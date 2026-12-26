@@ -12,7 +12,8 @@ RUN npm run build -w web && npm run build -w server \
 
 # ── runtime ──────────────────────────────────────────────────────────────────
 FROM node:22-alpine
-ENV NODE_ENV=production PORT=8787
+# PORT defaults to 8787; platforms may inject PORT (or SERVER_PORT on panels).
+ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
