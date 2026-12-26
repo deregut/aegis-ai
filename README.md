@@ -45,9 +45,8 @@ update). Node.js 20 or newer.
 
 ## Static-only hosting for the web app
 
-Some platforms only accept static files. Build the web app (`npm run build -w
-web`, or download `aegis-web-static.zip` from the GitHub release), upload the
-contents of `web/dist`, and run the server somewhere else (Docker, a panel,
+Some platforms only accept static files. Build the web app (`npm ci && npm run build -w web`), upload the contents of
+`web/dist`, and run the server somewhere else (Docker, a panel,
 Workers…). Then:
 
 1. In the uploaded `config.js`, set `apiBase` to the server's address,
