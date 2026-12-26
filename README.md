@@ -41,7 +41,8 @@ Upload the repository, keep the startup / main file as `index.js` and put
 your settings in the panel's variables or a `.env` file in the root. On first
 start `index.js` installs the build tools if needed, builds the web app and
 the server, then starts it (`AEGIS_REBUILD=1` forces a rebuild after an
-update). Node.js 20 or newer.
+update). Node.js 20 or newer. The panel's assigned port (`SERVER_PORT`) is used
+automatically; open the panel's address and port in the browser.
 
 ## Static-only hosting for the web app
 

@@ -1,11 +1,18 @@
-import { apiUrl } from '../api/client';
-import { useState } from 'react';
+import { apiUrl, assertBackend, NO_BACKEND } from '../api/client';
+import { useEffect, useState } from 'react';
 import { t } from '../i18n';
 import { Button, Input } from '../components/ui';
 
 export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [err, setErr] = useState('');
+
+  // Tell the user right away when there is no server behind this page.
+  useEffect(() => {
+    fetch(apiUrl('/health'))
+      .then((res) => assertBackend(res))
+      .catch(() => setErr(NO_BACKEND));
+  }, []);
 
   const submit = async () => {
     try {
@@ -14,7 +21,10 @@ export default function LoginPage() {
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({ password }),
+      }).catch(() => {
+        throw new Error(NO_BACKEND);
       });
+      assertBackend(res);
       if (!res.ok) {
         const b = await res.json().catch(() => ({}));
         if (res.status === 429) throw new Error(`Too many attempts. Try again in ${Math.ceil((b.retryAfter ?? 900) / 60)} min.`);

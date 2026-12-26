@@ -17,12 +17,26 @@ declare global {
 export const API_BASE = (typeof window !== 'undefined' ? window.AEGIS_CONFIG?.apiBase ?? '' : '').replace(/\/+$/, '');
 export const apiUrl = (path: string) => `${API_BASE}/api${path}`;
 
+const NO_BACKEND =
+  'Cannot reach the Aegis server API. If this page is on a static-only host, set apiBase in config.js to your server address (or run the whole project on your server instead).';
+
+/** A static host answers /api/... with index.html or 404: that means there is no backend behind it. */
+function assertBackend(res: Response) {
+  const ct = res.headers.get('content-type') ?? '';
+  if (ct.includes('text/html') || (!API_BASE && (res.status === 404 || res.status === 405) && !ct.includes('json'))) {
+    throw new ApiError(502, NO_BACKEND);
+  }
+}
+
 export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(apiUrl(path), {
     credentials: 'include',
     ...options,
     headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
+  }).catch(() => {
+    throw new ApiError(502, NO_BACKEND);
   });
+  assertBackend(res);
   if (!res.ok) {
     if (res.status === 401 && !location.pathname.startsWith('/login')) {
       location.href = '/login';
@@ -50,6 +64,8 @@ export function apiDownload(path: string) {
 }
 
 /** Read a Server-Sent Events response, calling onEvent for each JSON `data:` payload. */
+export { assertBackend, NO_BACKEND };
+
 export async function readEvents(res: Response, onEvent: (ev: any) => void): Promise<void> {
   if (!res.body) return;
   const reader = res.body.getReader();

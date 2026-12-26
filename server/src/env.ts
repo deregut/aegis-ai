@@ -76,7 +76,10 @@ export function setEnv(bindings: Record<string, unknown>): void {
 
 export function loadEnv(): Env {
   if (cached) return cached;
-  const parsed = EnvSchema.safeParse({ ...processEnv(), ...overrides });
+  const merged: Record<string, unknown> = { ...processEnv(), ...overrides };
+  // Hosting panels (Pterodactyl, Pelican…) assign the port as SERVER_PORT.
+  if ((merged.PORT === undefined || merged.PORT === '') && merged.SERVER_PORT) merged.PORT = merged.SERVER_PORT;
+  const parsed = EnvSchema.safeParse(merged);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `  - ${i.path.join('.')}: ${i.message}`).join('\n');
     throw new Error(`Invalid environment:\n${issues}`);
