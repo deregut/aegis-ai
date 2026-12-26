@@ -986,6 +986,7 @@ const providerItem = z
     enabled: z.boolean().default(true),
     /** A key typed in Settings: stored encrypted in the vault, never saved in settings. */
     apiKey: z.string().max(10_000).optional(),
+    models: z.array(z.string().min(1).max(200)).max(500).optional(),
   })
   .passthrough();
 
@@ -1041,7 +1042,49 @@ apiRoutes.post('/providers/:kind/models', async (c) => {
   const b = await body(c, z.object({ provider: providerItem }));
   const { listModels } = await import('../settings/providers.js');
   const { apiKey, ...cfg } = b.provider as any;
-  return c.json({ models: await listModels(kind as 'chat', cfg, typeof apiKey === 'string' ? apiKey.trim() || undefined : undefined) });
+  try {
+    return c.json({ models: await listModels(kind as 'chat', cfg, typeof apiKey === 'string' ? apiKey.trim() || undefined : undefined) });
+  } catch (e) {
+    return c.json({ models: [], error: (e as Error).message });
+  }
+});
+/** Settings "Test": one real call with the unsaved config (typed key or the saved one). */
+apiRoutes.post('/providers/:kind/test', async (c) => {
+  const kind = c.req.param('kind');
+  if (!['chat', 'embedding', 'rerank'].includes(kind)) throw new HttpError(400, 'invalid kind');
+  const b = await body(c, z.object({ provider: providerItem, model: z.string().max(200).optional() }));
+  const { providerKeyHost, resolveProviderApiKey, providerEndpoint, adapterIdFor, isCompatibleProvider } = await import('../settings/providers.js');
+  const p = b.provider as any;
+  const typed = typeof p.apiKey === 'string' ? p.apiKey.trim() : '';
+  const host = providerKeyHost(kind as 'chat', p);
+  const apiKey = typed || (p.vaultSecret && host ? await resolveProviderApiKey(p.vaultSecret, `https://${host}/`) : undefined) || undefined;
+  const t0 = Date.now();
+  try {
+    if (kind === 'chat') {
+      const model = b.model || p.models?.[0] || p.model;
+      if (!p.baseUrl) throw new Error('Base URL is required');
+      if (!model) throw new Error('Pick a model to test');
+      const { complete } = await import('../llm/index.js');
+      const reply = await complete({
+        messages: [{ role: 'user', content: 'Reply with the single word OK.' }],
+        maxTokens: 16,
+        kind: 'test',
+        runtime: { adapterId: adapterIdFor(p), model, apiKey, baseUrl: p.baseUrl, providerKind: isCompatibleProvider(p.provider) ? 'openai-compatible' : p.provider },
+      });
+      return c.json({ ok: true, ms: Date.now() - t0, detail: `${model} replied: ${reply.slice(0, 60) || '(empty)'}` });
+    }
+    if (kind === 'embedding') {
+      const { testEmbedding } = await import('../llm/embeddings.js');
+      const r = await testEmbedding({ ...p, apiKey });
+      return c.json({ ok: true, ms: Date.now() - t0, detail: `${r.model}: ${r.dim} dimensions`, dim: r.dim });
+    }
+    const { testRerank } = await import('../llm/rerank.js');
+    await testRerank({ ...p, apiKey });
+    return c.json({ ok: true, ms: Date.now() - t0, detail: 'ranking works' });
+  } catch (e) {
+    void providerEndpoint;
+    return c.json({ ok: false, ms: Date.now() - t0, error: (e as Error).message });
+  }
 });
 
 // ── MCP server endpoint (Aegis as an MCP server, Streamable HTTP) ────────────

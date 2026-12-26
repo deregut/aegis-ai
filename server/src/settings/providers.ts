@@ -8,8 +8,10 @@ export type ProviderKind = 'chat' | 'embedding' | 'rerank';
 export interface ChatProvider {
   id: string;
   kind: 'chat';
-  /** openai | anthropic | gemini, or any OpenAI-compatible preset id (custom, deepseek, openrouter…) */
+  /** API format: openai (Chat Completions) | anthropic (Messages) | gemini (generateContent); other ids are treated as Chat Completions */
   provider: string;
+  /** models the owner enabled on this provider; `model` is kept as the first one for older configs */
+  models?: string[];
   name: string;
   model: string;
   baseUrl?: string;
@@ -82,7 +84,7 @@ export function isCompatibleProvider(provider: string): boolean {
   return provider !== 'openai' && provider !== 'anthropic' && provider !== 'gemini';
 }
 
-function adapterIdFor(cfg: ChatProvider): 'openai' | 'anthropic' | 'gemini' {
+export function adapterIdFor(cfg: Pick<ChatProvider, 'provider'>): 'openai' | 'anthropic' | 'gemini' {
   if (cfg.provider === 'anthropic') return 'anthropic';
   if (cfg.provider === 'gemini') return 'gemini';
   return 'openai';
@@ -113,7 +115,7 @@ export async function getChatProvider(model?: string, hintProvider?: string): Pr
   }
   if (model) {
     const m = model.toLowerCase();
-    const exact = list.find((p) => p.id.toLowerCase() === m || p.name.toLowerCase() === m || (p.model && p.model.toLowerCase() === m));
+    const exact = list.find((p) => p.id.toLowerCase() === m || p.name.toLowerCase() === m || (p.model && p.model.toLowerCase() === m) || (p.models ?? []).some((x) => x.toLowerCase() === m));
     if (exact) return { cfg: exact, adapterId: adapterIdFor(exact) };
     const fam = familyOf(model);
     if (fam) {
@@ -184,7 +186,7 @@ export async function resolveChatRuntime(requestedModel?: string | null, fallbac
   const { cfg, adapterId } = await getChatProvider(requestedModel ?? undefined);
   // No built-in chat services: every call goes through a provider the owner configured.
   if (!cfg) throw new Error('No chat model configured. Add one in Settings → Chat models.');
-  const model = requestedModel || cfg.model || fallbackModel || '';
+  const model = requestedModel || fallbackModel || cfg.model || cfg.models?.[0] || '';
   if (!model) throw new Error(`Chat provider "${cfg.name || cfg.id}" has no model set. Pick one in Settings → Chat models.`);
   return {
     adapterId,
@@ -239,7 +241,7 @@ export async function listModels(kind: ProviderKind, providerConfig: ProviderCon
       const res = await fetch(url, {
         headers: { 'content-type': 'application/json', 'x-api-key': key ?? '', 'anthropic-version': '2023-06-01' },
       });
-      if (!res.ok) return [];
+      if (!res.ok) throw new Error(`GET ${url} → HTTP ${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
       const data: any = await res.json();
       const arr = Array.isArray(data?.data) ? data.data : [];
       return arr.map((m: any) => ({
@@ -253,7 +255,7 @@ export async function listModels(kind: ProviderKind, providerConfig: ProviderCon
       const root = (cfg.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '').replace(/\/models$/, '');
       const url = `${root}/models?pageSize=1000`;
       const res = await fetch(url, { headers: { 'content-type': 'application/json', 'x-goog-api-key': key ?? '' } });
-      if (!res.ok) return [];
+      if (!res.ok) throw new Error(`GET ${url} → HTTP ${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
       const data: any = await res.json();
       const arr = Array.isArray(data?.models) ? data.models : [];
       return arr.map((m: any) => {
@@ -268,11 +270,11 @@ export async function listModels(kind: ProviderKind, providerConfig: ProviderCon
     const root = cfg.modelsUrl ? (cfg.modelsUrl.replace(/\/$/, '').replace(/\/models$/, '')) : endpointRoot(cfg.baseUrl, 'https://api.openai.com/v1/chat/completions');
     const url = `${root}/models`;
     const res = await fetch(url, { headers: { authorization: `Bearer ${key ?? ''}` } });
-    if (!res.ok) return [];
+    if (!res.ok) throw new Error(`GET ${url} → HTTP ${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
     const data: any = await res.json();
-    const arr = Array.isArray(data?.data) ? data.data : [];
+    const arr = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
     return arr.map((m: any) => ({ id: m.id, displayName: m.id }));
-  } catch {
-    return [];
+  } catch (e) {
+    throw new Error((e as Error).message || 'could not list models');
   }
 }

@@ -100,8 +100,8 @@ export default function ChatPage() {
     refreshConvos();
     api<Project[]>('/projects').then(setProjects).catch(() => {});
     api<{ items: Agent[] }>('/agents').then((r) => setAgents(r.items)).catch(() => {});
-    api<{ model: string; enabled: boolean }[]>('/providers/chat')
-      .then((list) => setModelOptions([...new Set(list.filter((p) => p.enabled && p.model).map((p) => p.model))]))
+    api<{ model: string; models?: string[]; enabled: boolean }[]>('/providers/chat')
+      .then((list) => setModelOptions([...new Set(list.filter((p) => p.enabled).flatMap((p) => (p.models?.length ? p.models : p.model ? [p.model] : [])))]))
       .catch(() => {});
   }, [refreshConvos]);
 

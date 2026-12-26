@@ -2,170 +2,9 @@ import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
 import { Button, Card, Input, Select } from '../components/ui';
+import { ChatProviders, SingleService, allChatModels, type ChatProviderRow } from './ProviderSettings';
 
-type Kind = 'chat' | 'embedding' | 'rerank';
-interface Provider {
-  id: string;
-  provider: string;
-  name: string;
-  model: string;
-  baseUrl?: string;
-  vaultSecret?: string;
-  dim?: number;
-  enabled: boolean;
-  hasKey?: boolean;
-  /** typed in this form, sent once on save, never read back */
-  apiKey?: string;
-}
 interface Secret { id: string; name: string; allowedDomains: string[] }
-
-/** Chat: API formats only, no built-in vendors. Embedding / rerank: a few built-in services plus custom. */
-const PROVIDERS: Record<Kind, { value: string; label: string; baseUrl?: string }[]> = {
-  chat: [
-    { value: 'openai', label: 'Chat Completions API (/chat/completions)' },
-    { value: 'anthropic', label: 'Messages API (/messages)' },
-    { value: 'gemini', label: 'generateContent API (/models/{model}:streamGenerateContent)' },
-  ],
-  embedding: [
-    { value: 'cohere', label: 'Cohere', baseUrl: 'https://api.cohere.com/v2/embed' },
-    { value: 'voyage', label: 'Voyage AI', baseUrl: 'https://api.voyageai.com/v1/embeddings' },
-    { value: 'jina', label: 'Jina AI', baseUrl: 'https://api.jina.ai/v1/embeddings' },
-    { value: 'custom', label: 'Custom (/embeddings format)' },
-  ],
-  rerank: [
-    { value: 'cohere', label: 'Cohere', baseUrl: 'https://api.cohere.com/v2/rerank' },
-    { value: 'jina', label: 'Jina AI', baseUrl: 'https://api.jina.ai/v1/rerank' },
-    { value: 'custom', label: 'Custom (/rerank format)' },
-  ],
-};
-const TITLE: Record<Kind, string> = { chat: 'Chat models', embedding: 'Embeddings (memory & knowledge base)', rerank: 'Rerank (optional)' };
-/** Older saved configs may carry other ids; show them under their protocol. */
-const formatOf = (kind: Kind, provider: string) =>
-  PROVIDERS[kind].some((x) => x.value === provider) ? provider : kind === 'chat' ? 'openai' : 'custom';
-const presetBase = (kind: Kind, provider: string) => PROVIDERS[kind].find((x) => x.value === provider)?.baseUrl;
-/** Base URL is required for chat and custom services; built-in services have defaults. */
-const needsBase = (kind: Kind, provider: string) => kind === 'chat' || !presetBase(kind, provider);
-
-function ProviderCard(props: { kind: Kind; p: Provider; onChange: (patch: Partial<Provider>) => void; onRemove: () => void }) {
-  const { kind, p, onChange } = props;
-  const [models, setModels] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [modelMsg, setModelMsg] = useState('');
-
-  const fetchModels = async () => {
-    setLoading(true);
-    setModelMsg('');
-    try {
-      const r = await api<{ models: { id: string }[] }>(`/providers/${kind}/models`, { method: 'POST', body: JSON.stringify({ provider: { ...p, baseUrl: p.baseUrl || undefined } }) });
-      const ids = r.models.map((m) => m.id).sort();
-      setModels(ids);
-      setModelMsg(ids.length ? `${ids.length} models found` : 'No models returned — check the API key and Base URL.');
-      if (ids.length && !p.model) onChange({ model: ids[0] });
-    } catch (e: any) {
-      setModelMsg(e.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div style={{ border: '1px solid #1f2937', borderRadius: 10, padding: 14, marginBottom: 12, display: 'grid', gap: 10 }}>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <label style={{ ...lbl, flex: 1 }}>
-          {kind === 'chat' ? 'API format' : 'Service'}
-          <Select value={formatOf(kind, p.provider)} onChange={(e) => onChange({ provider: e.target.value })}>
-            {PROVIDERS[kind].map((x) => <option key={x.value} value={x.value}>{x.label}</option>)}
-          </Select>
-        </label>
-        <label style={{ fontSize: 13, color: '#cbd5e1', alignSelf: 'flex-end', paddingBottom: 8 }}>
-          <input type="checkbox" checked={p.enabled} onChange={(e) => onChange({ enabled: e.target.checked })} /> Enabled
-        </label>
-        <Button variant="danger" onClick={props.onRemove} style={{ alignSelf: 'flex-end' }}>Remove</Button>
-      </div>
-      <label style={lbl}>
-        {needsBase(kind, formatOf(kind, p.provider)) ? 'Base URL (required — API root like https://host/v1, or the full endpoint)' : 'Base URL (optional)'}
-        <Input placeholder={presetBase(kind, formatOf(kind, p.provider)) ?? 'https://…/v1'} value={p.baseUrl ?? ''} onChange={(e) => onChange({ baseUrl: e.target.value })} />
-      </label>
-      <label style={lbl}>
-        API key {p.hasKey && !p.apiKey ? <span style={{ color: '#4ade80' }}>· saved (leave empty to keep)</span> : null}
-        <Input type="password" autoComplete="off" placeholder={p.hasKey ? '••••••••  (saved)' : 'API key'} value={p.apiKey ?? ''} onChange={(e) => onChange({ apiKey: e.target.value })} />
-      </label>
-      <label style={lbl}>
-        Model
-        <div style={{ display: 'flex', gap: 8 }}>
-          <Input list={`models-${p.id}`} placeholder={kind === 'chat' ? 'model id — or fetch the list' : 'model id'} value={p.model} onChange={(e) => onChange({ model: e.target.value })} style={{ flex: 1 }} />
-          <datalist id={`models-${p.id}`}>{models.map((m) => <option key={m} value={m} />)}</datalist>
-          {kind === 'chat' && <Button variant="ghost" onClick={fetchModels} disabled={loading}>{loading ? 'Loading…' : 'Fetch models'}</Button>}
-        </div>
-        {modelMsg && <span style={{ color: '#9ca3af' }}>{modelMsg}</span>}
-      </label>
-      <div style={{ display: 'flex', gap: 8 }}>
-        <label style={{ ...lbl, flex: 1 }}>
-          Display name (optional)
-          <Input value={p.name} onChange={(e) => onChange({ name: e.target.value })} />
-        </label>
-        {kind === 'embedding' && (
-          <label style={{ ...lbl, width: 140 }}>
-            Dimensions
-            <Input placeholder="e.g. 1536" value={p.dim ?? ''} onChange={(e) => onChange({ dim: Number(e.target.value) || undefined })} />
-          </label>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function ProviderEditor({ kind }: { kind: Kind }) {
-  const [list, setList] = useState<Provider[]>([]);
-  const [msg, setMsg] = useState('');
-  const [saving, setSaving] = useState(false);
-  const load = () => api<Provider[]>(`/providers/${kind}`).then(setList).catch(() => {});
-  useEffect(() => { load(); }, [kind]);
-
-  const update = (i: number, patch: Partial<Provider>) => setList((l) => l.map((p, j) => (j === i ? { ...p, ...patch } : p)));
-  const add = () => setList((l) => [...l, { id: `${kind}-${Date.now().toString(36)}`, provider: PROVIDERS[kind][0].value, name: '', model: '', enabled: true, baseUrl: '' }]);
-  const save = async () => {
-    setMsg('');
-    const missing = list.find((p) => needsBase(kind, formatOf(kind, p.provider)) && !p.baseUrl?.trim());
-    if (missing) {
-      setMsg(`Base URL is required (${missing.name || 'unnamed provider'}).`);
-      return;
-    }
-    setSaving(true);
-    try {
-      await api(`/providers/${kind}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          list: list.map(({ hasKey: _h, ...p }) => ({
-            ...p,
-            provider: formatOf(kind, p.provider),
-            name: p.name || PROVIDERS[kind].find((x) => x.value === formatOf(kind, p.provider) && x.baseUrl)?.label || (() => { try { return new URL(p.baseUrl!).hostname; } catch { return p.id; } })(),
-            baseUrl: p.baseUrl?.trim() || undefined,
-            apiKey: p.apiKey?.trim() || undefined,
-            vaultSecret: p.vaultSecret || undefined,
-            dim: p.dim ? Number(p.dim) : undefined,
-          })),
-        }),
-      });
-      setMsg('Saved.');
-      await load();
-    } catch (e: any) {
-      setMsg(e.message);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Card title={TITLE[kind]} actions={<><Button variant="ghost" onClick={add}>Add provider</Button><Button onClick={save} disabled={saving}>{saving ? 'Saving…' : t('common.save')}</Button></>}>
-      {!list.length && <div style={{ fontSize: 13, color: '#6b7280' }}>No provider yet. Click “Add provider”.</div>}
-      {list.map((p, i) => (
-        <ProviderCard key={p.id} kind={kind} p={p} onChange={(patch) => update(i, patch)} onRemove={() => setList((l) => l.filter((_, j) => j !== i))} />
-      ))}
-      {msg && <div style={{ fontSize: 13, color: msg === 'Saved.' ? '#4ade80' : '#f87171' }}>{msg}</div>}
-    </Card>
-  );
-}
 
 export default function SettingsPage() {
   const [secrets, setSecrets] = useState<Secret[]>([]);
@@ -175,6 +14,8 @@ export default function SettingsPage() {
   const [pwMsg, setPwMsg] = useState('');
   const [searchKey, setSearchKey] = useState('');
   const [imageKey, setImageKey] = useState('');
+  const [chatList, setChatList] = useState<ChatProviderRow[]>([]);
+  const modelChoices = allChatModels(chatList);
 
   useEffect(() => {
     api<Secret[]>('/secrets').then(setSecrets).catch(() => {});
@@ -239,13 +80,20 @@ export default function SettingsPage() {
   return (
     <div>
       <h2 style={{ marginTop: 0 }}>{t('nav.settings')}</h2>
-      <ProviderEditor kind="chat" />
-      <ProviderEditor kind="embedding" />
-      <ProviderEditor kind="rerank" />
+      <ChatProviders onChanged={setChatList} />
+      <SingleService kind="embedding" />
+      <SingleService kind="rerank" />
 
       <Card title="General" actions={<Button onClick={saveGeneral}>{t('common.save')}</Button>}>
         <div style={{ display: 'grid', gap: 10, maxWidth: 720 }}>
-          <label style={lbl}>Default model<Input value={s.default_model ?? ''} onChange={(e) => setS({ ...s, default_model: e.target.value })} placeholder="model id (used when a chat names no model)" /></label>
+          <label style={lbl}>
+            Default chat model
+            <Select value={s.default_model ?? ''} onChange={(e) => setS({ ...s, default_model: e.target.value })}>
+              <option value="">{modelChoices.length ? `first model of the first provider (${modelChoices[0]})` : 'add a chat provider first'}</option>
+              {modelChoices.map((m) => <option key={m} value={m}>{m}</option>)}
+              {s.default_model && !modelChoices.includes(s.default_model) && <option value={s.default_model}>{s.default_model} (not in any provider)</option>}
+            </Select>
+          </label>
           <label style={lbl}>
             Web search provider
             <div style={{ display: 'flex', gap: 8 }}>

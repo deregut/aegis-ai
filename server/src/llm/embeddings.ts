@@ -4,9 +4,8 @@ import { assertWithinBudget, recordUsage } from '../usage/usage.js';
 import { withPathSuffix } from '../lib/url.js';
 
 /**
- * Embeddings through the configured provider (Settings → Embedding), falling
- * back to OpenAI text-embedding-3-small with a vault key bound to
- * api.openai.com. Supports OpenAI(-compatible), Cohere v2, Voyage and Jina.
+ * Embeddings through the configured service (Settings → Embeddings): Cohere v2,
+ * Voyage, Jina, or any /embeddings-format endpoint. No implicit fallback.
  */
 
 export interface EmbedResult {
@@ -21,6 +20,8 @@ interface EmbedCfg {
   baseUrl?: string;
   dim?: number;
   vaultSecret?: string;
+  /** key typed in Settings and not saved yet (test only) */
+  apiKey?: string;
 }
 
 const DEFAULTS: Record<string, { url: string; model: string }> = {
@@ -33,12 +34,14 @@ const DEFAULTS: Record<string, { url: string; model: string }> = {
 const BATCH = 64;
 
 async function callProvider(cfg: EmbedCfg, texts: string[], purpose: 'document' | 'query'): Promise<{ vectors: number[][]; tokens: number; model: string }> {
-  const def = DEFAULTS[cfg.provider] ?? DEFAULTS.openai;
-  const url = cfg.baseUrl ? withPathSuffix(cfg.baseUrl, cfg.provider === 'cohere' ? '/embed' : '/embeddings') : def.url;
-  const model = cfg.model || def.model;
+  const def = DEFAULTS[cfg.provider];
+  if (!def && !cfg.baseUrl) throw new Error('Embedding service needs a Base URL');
+  if (!def && !cfg.model) throw new Error('Embedding service needs a model id');
+  const url = cfg.baseUrl ? withPathSuffix(cfg.baseUrl, cfg.provider === 'cohere' ? '/embed' : '/embeddings') : def!.url;
+  const model = cfg.model || def!.model;
   const host = new URL(url).hostname;
   const { resolveProviderApiKey } = await import('../settings/providers.js');
-  const key = (await resolveProviderApiKey(cfg.vaultSecret, url)) ?? (await resolveSecretForHost(cfg.provider, host));
+  const key = cfg.apiKey || (await resolveProviderApiKey(cfg.vaultSecret, url)) || (await resolveSecretForHost(cfg.provider, host));
   if (!key) throw new Error(`No API key for embedding provider ${cfg.provider} (bound to ${host})`);
   const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
 
@@ -58,7 +61,7 @@ async function callProvider(cfg: EmbedCfg, texts: string[], purpose: 'document' 
   const body: Record<string, unknown> = { model, input: texts };
   if (cfg.provider === 'voyage') body.input_type = purpose;
   if (cfg.provider === 'jina') body.task = purpose === 'query' ? 'retrieval.query' : 'retrieval.passage';
-  if (cfg.dim && (cfg.provider === 'openai' || cfg.provider === 'jina') && /text-embedding-3|jina-embeddings-v3/.test(model)) body.dimensions = cfg.dim;
+  if (cfg.dim) body.dimensions = cfg.dim;
   const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
   if (!res.ok) throw new Error(`embedding failed: ${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
   const json: any = await res.json();
@@ -72,7 +75,8 @@ export async function embedTexts(texts: string[], purpose: 'document' | 'query' 
   await assertWithinBudget();
   const { getEnabledProviders } = await import('../settings/providers.js');
   const list = (await getEnabledProviders('embedding')) as unknown as EmbedCfg[];
-  const cfg: EmbedCfg = list[0] ?? { provider: 'openai' };
+  const cfg = list[0];
+  if (!cfg) throw new Error('No embedding service configured (Settings → Embeddings)');
   const vectors: number[][] = [];
   let tokens = 0;
   let model = '';
@@ -87,4 +91,11 @@ export async function embedTexts(texts: string[], purpose: 'document' | 'query' 
   if (vectors.some((v) => v.length !== dim)) logger.warn('embedding provider returned mixed dimensions');
   if (tokens) await recordUsage({ model, kind: 'embedding', promptTokens: tokens, completionTokens: 0 });
   return { vectors, dim, model };
+}
+
+/** Settings "Test": embed one string with an unsaved config; returns the vector size. */
+export async function testEmbedding(cfg: EmbedCfg): Promise<{ dim: number; model: string }> {
+  const r = await callProvider(cfg, ['hello world'], 'document');
+  if (!Array.isArray(r.vectors?.[0])) throw new Error('embedding provider returned no vectors');
+  return { dim: r.vectors[0].length, model: r.model };
 }
