@@ -180,10 +180,12 @@ export interface ChatRuntime {
  * Everything needed to call a chat model. An explicitly requested model always
  * wins; the provider's configured model is only the default.
  */
-export async function resolveChatRuntime(requestedModel?: string | null, fallbackModel = 'gpt-5.1'): Promise<ChatRuntime> {
+export async function resolveChatRuntime(requestedModel?: string | null, fallbackModel?: string | null): Promise<ChatRuntime> {
   const { cfg, adapterId } = await getChatProvider(requestedModel ?? undefined);
-  const model = requestedModel || cfg?.model || fallbackModel;
-  if (!cfg) return { adapterId, model };
+  // No built-in chat services: every call goes through a provider the owner configured.
+  if (!cfg) throw new Error('No chat model configured. Add one in Settings → Chat models.');
+  const model = requestedModel || cfg.model || fallbackModel || '';
+  if (!model) throw new Error(`Chat provider "${cfg.name || cfg.id}" has no model set. Pick one in Settings → Chat models.`);
   return {
     adapterId,
     model,
@@ -248,8 +250,8 @@ export async function listModels(kind: ProviderKind, providerConfig: ProviderCon
     }
 
     if (cfg.provider === 'gemini') {
-      const base = 'https://generativelanguage.googleapis.com';
-      const url = `${base}/v1beta/models?pageSize=1000`;
+      const root = (cfg.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '').replace(/\/models$/, '');
+      const url = `${root}/models?pageSize=1000`;
       const res = await fetch(url, { headers: { 'content-type': 'application/json', 'x-goog-api-key': key ?? '' } });
       if (!res.ok) return [];
       const data: any = await res.json();

@@ -23,7 +23,6 @@ export const MODE_MAX_STEPS: Record<PermissionMode, number> = {
   root: 2000,
 };
 
-export const DEFAULT_MODEL = 'gpt-5.1';
 
 export type ChatStreamEvent =
   | { type: 'user_message'; id: string; content: string; parentId: string | null }
@@ -290,9 +289,15 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
   }
   if (input.modeCap) mode = minMode(mode, input.modeCap);
   const maxSteps = Math.min(Math.max(Number(input.maxSteps) || MODE_MAX_STEPS[mode], 1), MODE_MAX_STEPS[mode]);
-  const defaultModel = (await getSetting<string>('default_model').catch(() => undefined)) || DEFAULT_MODEL;
+  const defaultModel = (await getSetting<string>('default_model').catch(() => undefined)) || null;
   const requestedModel = input.model || agent?.model || project?.defaultModel || null;
-  const runtime = await resolveChatRuntime(requestedModel, defaultModel);
+  let runtime: Awaited<ReturnType<typeof resolveChatRuntime>>;
+  try {
+    runtime = await resolveChatRuntime(requestedModel, defaultModel);
+  } catch (e) {
+    yield { type: 'error', message: (e as Error).message };
+    return;
+  }
   const adapter = adapterFor(runtime.adapterId);
 
   // ── 1. user message ──────────────────────────────────────────────────────

@@ -65,7 +65,7 @@ export function toGemini(messages: LlmMessage[]): { system: string[]; contents: 
 export const geminiAdapter: LlmAdapter = {
   id: 'gemini',
   displayName: 'Google Gemini',
-  defaultModels: ['gemini-3-pro-preview', 'gemini-3-flash-preview', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+  defaultModels: [],
   async *stream(messages, opts) {
     const base = (opts.baseUrl || OFFICIAL).replace(/\/+$/, '');
     const key = opts.apiKey ?? (await resolveSecretForHost('gemini', hostOf(base))) ?? undefined;

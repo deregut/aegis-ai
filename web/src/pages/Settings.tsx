@@ -19,50 +19,33 @@ interface Provider {
 }
 interface Secret { id: string; name: string; allowedDomains: string[] }
 
+/** Chat: API formats only, no built-in vendors. Embedding / rerank: a few built-in services plus custom. */
 const PROVIDERS: Record<Kind, { value: string; label: string; baseUrl?: string }[]> = {
   chat: [
-    { value: 'openai', label: 'OpenAI' },
-    { value: 'anthropic', label: 'Anthropic (Claude)' },
-    { value: 'gemini', label: 'Google Gemini' },
-    { value: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
-    { value: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1' },
-    { value: 'xai', label: 'xAI (Grok)', baseUrl: 'https://api.x.ai/v1' },
-    { value: 'mistral', label: 'Mistral', baseUrl: 'https://api.mistral.ai/v1' },
-    { value: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' },
-    { value: 'together', label: 'Together AI', baseUrl: 'https://api.together.xyz/v1' },
-    { value: 'fireworks', label: 'Fireworks AI', baseUrl: 'https://api.fireworks.ai/inference/v1' },
-    { value: 'perplexity', label: 'Perplexity', baseUrl: 'https://api.perplexity.ai' },
-    { value: 'moonshot', label: 'Moonshot (Kimi)', baseUrl: 'https://api.moonshot.ai/v1' },
-    { value: 'qwen', label: 'Alibaba Qwen (DashScope)', baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1' },
-    { value: 'zhipu', label: 'Zhipu GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
-    { value: 'siliconflow', label: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1' },
-    { value: 'ollama', label: 'Ollama (self-hosted)', baseUrl: 'http://localhost:11434/v1' },
-    { value: 'custom', label: 'Other OpenAI-compatible (relay / proxy)' },
+    { value: 'openai', label: 'Chat Completions API (/chat/completions)' },
+    { value: 'anthropic', label: 'Messages API (/messages)' },
+    { value: 'gemini', label: 'generateContent API (/models/{model}:streamGenerateContent)' },
   ],
   embedding: [
-    { value: 'openai', label: 'OpenAI' },
-    { value: 'cohere', label: 'Cohere' },
-    { value: 'voyage', label: 'Voyage' },
-    { value: 'jina', label: 'Jina' },
-    { value: 'custom', label: 'OpenAI-compatible' },
+    { value: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1/embeddings' },
+    { value: 'cohere', label: 'Cohere', baseUrl: 'https://api.cohere.com/v2/embed' },
+    { value: 'voyage', label: 'Voyage AI', baseUrl: 'https://api.voyageai.com/v1/embeddings' },
+    { value: 'jina', label: 'Jina AI', baseUrl: 'https://api.jina.ai/v1/embeddings' },
+    { value: 'custom', label: 'Custom (/embeddings format)' },
   ],
   rerank: [
-    { value: 'cohere', label: 'Cohere' },
-    { value: 'jina', label: 'Jina' },
-    { value: 'custom', label: 'Custom' },
+    { value: 'cohere', label: 'Cohere', baseUrl: 'https://api.cohere.com/v2/rerank' },
+    { value: 'jina', label: 'Jina AI', baseUrl: 'https://api.jina.ai/v1/rerank' },
+    { value: 'custom', label: 'Custom (/rerank format)' },
   ],
 };
 const TITLE: Record<Kind, string> = { chat: 'Chat models', embedding: 'Embeddings (memory & knowledge base)', rerank: 'Rerank (optional)' };
+/** Older saved configs may carry other ids; show them under their protocol. */
+const formatOf = (kind: Kind, provider: string) =>
+  PROVIDERS[kind].some((x) => x.value === provider) ? provider : kind === 'chat' ? 'openai' : 'custom';
 const presetBase = (kind: Kind, provider: string) => PROVIDERS[kind].find((x) => x.value === provider)?.baseUrl;
-const BASE_HINT: Record<string, string> = {
-  openai: 'https://api.openai.com/v1 (leave empty for default)',
-  anthropic: 'https://api.anthropic.com/v1 (leave empty for default)',
-  gemini: 'leave empty for default',
-  custom: 'https://your-relay.example.com/v1 (required)',
-  cohere: 'leave empty for default',
-  voyage: 'leave empty for default',
-  jina: 'leave empty for default',
-};
+/** Base URL is required for chat and custom services; built-in services have defaults. */
+const needsBase = (kind: Kind, provider: string) => kind === 'chat' || !presetBase(kind, provider);
 
 function ProviderCard(props: { kind: Kind; p: Provider; onChange: (patch: Partial<Provider>) => void; onRemove: () => void }) {
   const { kind, p, onChange } = props;
@@ -90,16 +73,8 @@ function ProviderCard(props: { kind: Kind; p: Provider; onChange: (patch: Partia
     <div style={{ border: '1px solid #1f2937', borderRadius: 10, padding: 14, marginBottom: 12, display: 'grid', gap: 10 }}>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
         <label style={{ ...lbl, flex: 1 }}>
-          Provider
-          <Select
-            value={p.provider}
-            onChange={(e) => {
-              const next = e.target.value;
-              // Fill the preset's Base URL unless the user typed their own.
-              const typedOwn = p.baseUrl && p.baseUrl !== presetBase(kind, p.provider);
-              onChange({ provider: next, ...(typedOwn ? {} : { baseUrl: presetBase(kind, next) ?? '' }) });
-            }}
-          >
+          {kind === 'chat' ? 'API format' : 'Service'}
+          <Select value={formatOf(kind, p.provider)} onChange={(e) => onChange({ provider: e.target.value })}>
             {PROVIDERS[kind].map((x) => <option key={x.value} value={x.value}>{x.label}</option>)}
           </Select>
         </label>
@@ -109,17 +84,17 @@ function ProviderCard(props: { kind: Kind; p: Provider; onChange: (patch: Partia
         <Button variant="danger" onClick={props.onRemove} style={{ alignSelf: 'flex-end' }}>Remove</Button>
       </div>
       <label style={lbl}>
-        Base URL
-        <Input placeholder={BASE_HINT[p.provider] ?? presetBase(kind, p.provider) ?? ''} value={p.baseUrl ?? ''} onChange={(e) => onChange({ baseUrl: e.target.value })} />
+        {needsBase(kind, formatOf(kind, p.provider)) ? 'Base URL (required — API root like https://host/v1, or the full endpoint)' : 'Base URL (optional)'}
+        <Input placeholder={presetBase(kind, formatOf(kind, p.provider)) ?? 'https://…/v1'} value={p.baseUrl ?? ''} onChange={(e) => onChange({ baseUrl: e.target.value })} />
       </label>
       <label style={lbl}>
         API key {p.hasKey && !p.apiKey ? <span style={{ color: '#4ade80' }}>· saved (leave empty to keep)</span> : null}
-        <Input type="password" autoComplete="off" placeholder={p.hasKey ? '••••••••  (saved)' : 'sk-…'} value={p.apiKey ?? ''} onChange={(e) => onChange({ apiKey: e.target.value })} />
+        <Input type="password" autoComplete="off" placeholder={p.hasKey ? '••••••••  (saved)' : 'API key'} value={p.apiKey ?? ''} onChange={(e) => onChange({ apiKey: e.target.value })} />
       </label>
       <label style={lbl}>
         Model
         <div style={{ display: 'flex', gap: 8 }}>
-          <Input list={`models-${p.id}`} placeholder={kind === 'chat' ? 'e.g. gpt-5.1 — or fetch the list' : 'model id'} value={p.model} onChange={(e) => onChange({ model: e.target.value })} style={{ flex: 1 }} />
+          <Input list={`models-${p.id}`} placeholder={kind === 'chat' ? 'model id — or fetch the list' : 'model id'} value={p.model} onChange={(e) => onChange({ model: e.target.value })} style={{ flex: 1 }} />
           <datalist id={`models-${p.id}`}>{models.map((m) => <option key={m} value={m} />)}</datalist>
           {kind === 'chat' && <Button variant="ghost" onClick={fetchModels} disabled={loading}>{loading ? 'Loading…' : 'Fetch models'}</Button>}
         </div>
@@ -149,9 +124,14 @@ function ProviderEditor({ kind }: { kind: Kind }) {
   useEffect(() => { load(); }, [kind]);
 
   const update = (i: number, patch: Partial<Provider>) => setList((l) => l.map((p, j) => (j === i ? { ...p, ...patch } : p)));
-  const add = () => setList((l) => [...l, { id: `${kind}-${Date.now().toString(36)}`, provider: PROVIDERS[kind][0].value, name: '', model: '', enabled: true, baseUrl: PROVIDERS[kind][0].baseUrl }]);
+  const add = () => setList((l) => [...l, { id: `${kind}-${Date.now().toString(36)}`, provider: PROVIDERS[kind][0].value, name: '', model: '', enabled: true, baseUrl: '' }]);
   const save = async () => {
     setMsg('');
+    const missing = list.find((p) => needsBase(kind, formatOf(kind, p.provider)) && !p.baseUrl?.trim());
+    if (missing) {
+      setMsg(`Base URL is required (${missing.name || 'unnamed provider'}).`);
+      return;
+    }
     setSaving(true);
     try {
       await api(`/providers/${kind}`, {
@@ -159,7 +139,8 @@ function ProviderEditor({ kind }: { kind: Kind }) {
         body: JSON.stringify({
           list: list.map(({ hasKey: _h, ...p }) => ({
             ...p,
-            name: p.name || PROVIDERS[kind].find((x) => x.value === p.provider)?.label || p.provider,
+            provider: formatOf(kind, p.provider),
+            name: p.name || PROVIDERS[kind].find((x) => x.value === formatOf(kind, p.provider) && x.baseUrl)?.label || (() => { try { return new URL(p.baseUrl!).hostname; } catch { return p.id; } })(),
             baseUrl: p.baseUrl?.trim() || undefined,
             apiKey: p.apiKey?.trim() || undefined,
             vaultSecret: p.vaultSecret || undefined,
@@ -260,7 +241,7 @@ export default function SettingsPage() {
 
       <Card title="General" actions={<Button onClick={saveGeneral}>{t('common.save')}</Button>}>
         <div style={{ display: 'grid', gap: 10, maxWidth: 720 }}>
-          <label style={lbl}>Default model<Input value={s.default_model ?? ''} onChange={(e) => setS({ ...s, default_model: e.target.value })} placeholder="gpt-5.1" /></label>
+          <label style={lbl}>Default model<Input value={s.default_model ?? ''} onChange={(e) => setS({ ...s, default_model: e.target.value })} placeholder="model id (used when a chat names no model)" /></label>
           <label style={lbl}>
             Web search provider
             <div style={{ display: 'flex', gap: 8 }}>
@@ -274,10 +255,10 @@ export default function SettingsPage() {
             </div>
           </label>
           <label style={lbl}>
-            Image generation (OpenAI Images-compatible)
+            Image generation (/images/generations format)
             <div style={{ display: 'flex', gap: 8 }}>
-              <Input placeholder="base URL (default OpenAI)" value={s.image_provider?.baseUrl ?? ''} onChange={(e) => setS({ ...s, image_provider: { ...(s.image_provider ?? {}), baseUrl: e.target.value } })} />
-              <Input placeholder="model (gpt-image-1)" value={s.image_provider?.model ?? ''} onChange={(e) => setS({ ...s, image_provider: { ...(s.image_provider ?? {}), model: e.target.value } })} />
+              <Input placeholder="Base URL, e.g. https://…/v1" value={s.image_provider?.baseUrl ?? ''} onChange={(e) => setS({ ...s, image_provider: { ...(s.image_provider ?? {}), baseUrl: e.target.value } })} />
+              <Input placeholder="image model id" value={s.image_provider?.model ?? ''} onChange={(e) => setS({ ...s, image_provider: { ...(s.image_provider ?? {}), model: e.target.value } })} />
               <Input type="password" autoComplete="off" placeholder={s.image_provider?.vaultSecret ? '••••••••  (saved)' : 'API key'} value={imageKey} onChange={(e) => setImageKey(e.target.value)} />
             </div>
           </label>

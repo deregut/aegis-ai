@@ -44,10 +44,10 @@ export default function VaultPage() {
         <div style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', gap: 8 }}>
             <Input placeholder={t('vault.name')} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-            <Input placeholder="kind (e.g. openai, anthropic, gemini, api_key)" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })} />
+            <Input placeholder="kind (free text, e.g. api_key, token)" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })} />
           </div>
           <Input type="password" autoComplete="off" placeholder={t('vault.value')} value={form.value} onChange={(e) => setForm({ ...form, value: e.target.value })} />
-          <Input placeholder={`${t('vault.allowedDomains')} — required for tools, e.g. api.openai.com`} value={form.allowedDomains} onChange={(e) => setForm({ ...form, allowedDomains: e.target.value })} />
+          <Input placeholder={`${t('vault.allowedDomains')} — required for tools, e.g. api.example.com`} value={form.allowedDomains} onChange={(e) => setForm({ ...form, allowedDomains: e.target.value })} />
           <div style={{ fontSize: 12, color: '#6b7280' }}>
             The value is encrypted and never shown again. The model can only use a secret (via {'{{secret:name}}'} in http_request) for the hosts listed here; a secret without domains can only be attached explicitly to a provider or MCP server.
           </div>

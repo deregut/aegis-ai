@@ -5,6 +5,7 @@ import { getSetting, setSetting } from '../settings/store.js';
 import { createApproval, waitForDecision } from '../permissions/approvals.js';
 import { complete } from '../llm/index.js';
 import { assertWithinBudget, recordUsage } from '../usage/usage.js';
+import { withPathSuffix } from '../lib/url.js';
 
 const SECRET_RE = /\{\{secret:([^}]+)\}\}/g;
 const HAS_SECRET = /\{\{secret:/;
@@ -88,7 +89,7 @@ registerTool({
   async run(input, ctx) {
     await assertWithinBudget();
     const cfg = (await getSetting<{ baseUrl?: string; model?: string; vaultSecret?: string }>('image_provider')) ?? {};
-    const url = cfg.baseUrl || 'https://api.openai.com/v1/images/generations';
+    const url = cfg.baseUrl ? withPathSuffix(cfg.baseUrl, '/images/generations') : 'https://api.openai.com/v1/images/generations';
     const host = new URL(url).hostname;
     const { resolveProviderApiKey } = await import('../settings/providers.js');
     const key = (await resolveProviderApiKey(cfg.vaultSecret, url)) ?? (await resolveSecretForHost('openai', host));

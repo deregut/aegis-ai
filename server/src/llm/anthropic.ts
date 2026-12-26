@@ -1,6 +1,7 @@
 import type { LlmAdapter, LlmMessage } from './types.js';
 import { resolveSecretForHost } from '../vault/vault.js';
 import { readSse, hostOf } from './sse.js';
+import { withPathSuffix } from '../lib/url.js';
 
 const OFFICIAL = 'https://api.anthropic.com/v1/messages';
 
@@ -55,9 +56,9 @@ export function toAnthropic(messages: LlmMessage[]): { system: string[]; message
 export const anthropicAdapter: LlmAdapter = {
   id: 'anthropic',
   displayName: 'Anthropic',
-  defaultModels: ['claude-opus-4-5', 'claude-sonnet-4-5', 'claude-haiku-4-5'],
+  defaultModels: [],
   async *stream(messages, opts) {
-    const url = opts.baseUrl || OFFICIAL;
+    const url = opts.baseUrl ? withPathSuffix(opts.baseUrl, '/messages') : OFFICIAL;
     const key = opts.apiKey ?? (await resolveSecretForHost('anthropic', hostOf(url))) ?? undefined;
     if (!key) {
       yield { type: 'error', message: `No Anthropic API key configured or bound to ${hostOf(url)}.` };

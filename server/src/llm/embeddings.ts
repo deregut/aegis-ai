@@ -1,6 +1,7 @@
 import { resolveSecretForHost } from '../vault/vault.js';
 import { logger } from '../lib/logger.js';
 import { assertWithinBudget, recordUsage } from '../usage/usage.js';
+import { withPathSuffix } from '../lib/url.js';
 
 /**
  * Embeddings through the configured provider (Settings → Embedding), falling
@@ -33,7 +34,7 @@ const BATCH = 64;
 
 async function callProvider(cfg: EmbedCfg, texts: string[], purpose: 'document' | 'query'): Promise<{ vectors: number[][]; tokens: number; model: string }> {
   const def = DEFAULTS[cfg.provider] ?? DEFAULTS.openai;
-  const url = cfg.baseUrl || def.url;
+  const url = cfg.baseUrl ? withPathSuffix(cfg.baseUrl, cfg.provider === 'cohere' ? '/embed' : '/embeddings') : def.url;
   const model = cfg.model || def.model;
   const host = new URL(url).hostname;
   const { resolveProviderApiKey } = await import('../settings/providers.js');

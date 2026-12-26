@@ -30,7 +30,7 @@ export function chatCompletionsUrl(baseUrl?: string): string {
 export const openaiAdapter: LlmAdapter = {
   id: 'openai',
   displayName: 'OpenAI',
-  defaultModels: ['gpt-5.1', 'gpt-5', 'gpt-5-mini', 'gpt-4.1'],
+  defaultModels: [],
   async *stream(messages, opts) {
     const url = chatCompletionsUrl(opts.baseUrl);
     const official = hostOf(url) === 'api.openai.com';
