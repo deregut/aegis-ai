@@ -4,8 +4,21 @@ export class ApiError extends Error {
   }
 }
 
+declare global {
+  interface Window {
+    AEGIS_CONFIG?: { apiBase?: string };
+  }
+}
+
+/**
+ * Where the API lives. Empty (default) = same origin as the web app.
+ * For static-only hosting set `apiBase` in /config.js, e.g. "https://api.example.com".
+ */
+export const API_BASE = (typeof window !== 'undefined' ? window.AEGIS_CONFIG?.apiBase ?? '' : '').replace(/\/+$/, '');
+export const apiUrl = (path: string) => `${API_BASE}/api${path}`;
+
 export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(`/api${path}`, {
+  const res = await fetch(apiUrl(path), {
     credentials: 'include',
     ...options,
     headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
@@ -26,14 +39,14 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
 
 /** Fetch a text endpoint (e.g. SKILL.md). */
 export async function apiText(path: string): Promise<string> {
-  const res = await fetch(`/api${path}`, { credentials: 'include' });
+  const res = await fetch(apiUrl(path), { credentials: 'include' });
   if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`);
   return res.text();
 }
 
 /** Open a download in a new tab (the session cookie is sent with the navigation). */
 export function apiDownload(path: string) {
-  window.open(`/api${path}`, '_blank', 'noopener');
+  window.open(apiUrl(path), '_blank', 'noopener');
 }
 
 /** Read a Server-Sent Events response, calling onEvent for each JSON `data:` payload. */

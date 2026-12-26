@@ -35,6 +35,33 @@ npm run db:migrate
 npm run dev            # API on :8787, web on :5173
 ```
 
+## Game/VPS panels (Pterodactyl and similar)
+
+Upload the repository, keep the startup / main file as `index.js` and put
+your settings in the panel's variables or a `.env` file in the root. On first
+start `index.js` installs the build tools if needed, builds the web app and
+the server, then starts it (`AEGIS_REBUILD=1` forces a rebuild after an
+update). Node.js 20 or newer.
+
+## Static-only hosting for the web app
+
+Some platforms only accept static files. Build the web app (`npm run build -w
+web`, or download `aegis-web-static.zip` from the GitHub release), upload the
+contents of `web/dist`, and run the server somewhere else (Docker, a panel,
+Workers…). Then:
+
+1. In the uploaded `config.js`, set `apiBase` to the server's address,
+   e.g. `'https://api.example.com'` (no rebuild needed).
+2. On the server set `CORS_ORIGIN` to the web app's origin,
+   e.g. `https://app.example.com`.
+3. Best: put both on the same site (`app.example.com` + `api.example.com`).
+   If the domains are completely different, also set `COOKIE_CROSS_SITE=true`
+   (HTTPS required; some browsers block third-party cookies, so same-site is
+   more reliable).
+
+`_redirects` (Netlify / Cloudflare Pages) and `404.html` (GitHub Pages) are
+included so deep links like `/chat/…` load the app.
+
 ## Deploy serverless
 
 Run `npm run db:migrate` (from your machine or CI, with `DATABASE_URL` set)

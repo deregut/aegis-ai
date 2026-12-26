@@ -40,6 +40,10 @@ const EnvSchema = z.object({
     .refine((s) => !WEAK_PASSWORDS.has(s), 'must not be a placeholder/default password'),
   PORT: z.coerce.number().default(8787),
   CORS_ORIGIN: z.string().default(''),
+  COOKIE_CROSS_SITE: z
+    .string()
+    .default('false')
+    .transform((v) => /^(1|true|yes)$/i.test(v)),
   AUTO_MIGRATE: z.string().default('true'),
   NODE_ENV: z.string().default('production'),
   LOG_LEVEL: z.string().default('info'),

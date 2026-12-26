@@ -1,10 +1,23 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
+import { copyFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+/** GitHub Pages-style hosts serve 404.html for unknown paths: make it the SPA shell. */
+const spaFallback = () => ({
+  name: 'aegis-spa-404',
+  apply: 'build' as const,
+  closeBundle() {
+    const out = resolve(__dirname, 'dist');
+    copyFileSync(resolve(out, 'index.html'), resolve(out, '404.html'));
+  },
+});
 
 export default defineConfig({
   plugins: [
     react(),
+    spaFallback(),
     VitePWA({
       registerType: 'autoUpdate',
       manifest: {
@@ -21,6 +34,8 @@ export default defineConfig({
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         // API calls and downloads (/api/...) must always reach the server, never the SPA shell.
         navigateFallbackDenylist: [/^\/api\//],
+        // config.js is edited per deployment; always fetch it fresh.
+        globIgnores: ['**/config.js'],
         maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
       },
     }),

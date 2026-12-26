@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { api, apiDownload, readEvents } from '../api/client';
+import { api, apiDownload, apiUrl, readEvents } from '../api/client';
 import { t } from '../i18n';
 import { Button, Select, Textarea } from '../components/ui';
 import MdInner from '../components/MdInner';
@@ -160,7 +160,7 @@ export default function ChatPage() {
     let finalLeaf: string | null = null;
     const patch = (id: string, f: (m: Msg) => Msg) => setAll((p) => p.map((m) => (m.id === id ? f(m) : m)));
     try {
-      const res = await fetch(`/api${path}`, {
+      const res = await fetch(apiUrl(path), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',

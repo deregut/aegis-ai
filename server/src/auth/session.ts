@@ -54,8 +54,10 @@ export const SESSION_COOKIE = 'aegis_session';
 export function cookieOptions() {
   return {
     httpOnly: true,
-    secure: env.NODE_ENV === 'production',
-    sameSite: 'Strict' as const,
+    // COOKIE_CROSS_SITE: the web app is hosted on a different site than the API
+    // (static-only hosting). Browsers then require SameSite=None + Secure.
+    secure: env.COOKIE_CROSS_SITE || env.NODE_ENV === 'production',
+    sameSite: (env.COOKIE_CROSS_SITE ? 'None' : 'Strict') as 'None' | 'Strict',
     path: '/',
     maxAge: SESSION_TTL_SECONDS,
   };

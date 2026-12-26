@@ -11,7 +11,7 @@
     "dev": "concurrently -n server,web -c blue,green \"npm run dev -w server\" \"npm run dev -w web\"",
     "build": "npm run build -w web && npm run build -w server",
     "test": "npm run test -w server",
-    "start": "npm run start -w server",
+    "start": "node index.js",
     "test:integration": "npm run test:integration -w server",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
     "db:migrate": "npm run db:migrate -w server"
@@ -21,5 +21,12 @@
   },
   "engines": {
     "node": ">=20"
+  },
+  "main": "index.js",
+  "overrides": {
+    "katex": "^0.19.2",
+    "glob": "^15.0.15",
+    "minimatch": "^11.0.27",
+    "eta": "4.6.1"
   }
 }

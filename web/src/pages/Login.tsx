@@ -1,3 +1,4 @@
+import { apiUrl } from '../api/client';
 import { useState } from 'react';
 import { t } from '../i18n';
 import { Button, Input } from '../components/ui';
@@ -8,7 +9,7 @@ export default function LoginPage() {
 
   const submit = async () => {
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch(apiUrl('/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
