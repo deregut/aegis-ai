@@ -1,15 +1,15 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
+  "installCommand": "cd .. && npm install",
+  "buildCommand": "npm run build:vercel",
+  "outputDirectory": "public",
   "functions": {
-    "api/index.ts": {
-      "memory": 1024,
-      "maxDuration": 10
-    }
+    "api/index.ts": { "memory": 1024, "maxDuration": 300 }
   },
-  "buildCommand": "npm run build",
-  "outputDirectory": "../web/dist",
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index" },
-    { "source": "/(.*)", "destination": "/api/index" }
-  ]
+    { "source": "/api/(.*)", "destination": "/api" },
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
+  ],
+  "crons": [{ "path": "/api/cron", "schedule": "*/5 * * * *" }]
 }

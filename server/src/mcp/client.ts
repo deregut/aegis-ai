@@ -1,14 +1,21 @@
 import { db } from '../db/client.js';
 import { mcpServers } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
-import { resolveSecretForHost } from '../vault/vault.js';
+import { resolveSecretRef } from '../vault/vault.js';
+import { assertPublicUrl } from '../tools/ssrf.js';
+import { getSetting } from '../settings/store.js';
+import { readSse } from '../llm/sse.js';
+import { registerToolProvider, type Tool } from '../tools/registry.js';
+import { logger } from '../lib/logger.js';
 
 /**
- * MCP client over Streamable HTTP transport (protocol version 2025-06-18).
- * Remote MCP servers are configured in the UI; headers can be filled from
- * vault secrets. Includes initialize + session handling and SSE streaming
- * response parsing.
+ * MCP client over Streamable HTTP (protocol 2025-06-18): initialize once per
+ * server and reuse the session, send notifications/initialized, include
+ * MCP-Protocol-Version on every request, and accept JSON or SSE responses.
+ * Remote tools are exposed to the model as `mcp__<server>__<tool>` (always
+ * approval-gated as dangerous).
  */
+
 export interface McpServerConfig {
   id: string;
   name: string;
@@ -18,147 +25,200 @@ export interface McpServerConfig {
 }
 
 const PROTOCOL_VERSION = '2025-06-18';
+const SESSION_TTL_MS = 10 * 60 * 1000;
 
-function jsonRpc(id: number, method: string, params?: unknown) {
-  return { jsonrpc: '2.0', id, method, params: params ?? {} };
+interface Session {
+  id?: string;
+  protocolVersion: string;
+  at: number;
 }
+const sessions = new Map<string, Session>();
+let rpcId = 1;
 
 export async function listMcpServers(): Promise<McpServerConfig[]> {
   const rows = await db.select().from(mcpServers).where(eq(mcpServers.enabled, true));
   return rows.map((r) => ({ id: r.id, name: r.name, transport: r.transport, url: r.url, headersSecretId: r.headersSecretId }));
 }
 
-async function buildHeaders(server: McpServerConfig, host: string, sessionId?: string): Promise<Record<string, string>> {
+export async function getMcpServer(id: string): Promise<McpServerConfig | null> {
+  const [r] = await db.select().from(mcpServers).where(eq(mcpServers.id, id));
+  return r ? { id: r.id, name: r.name, transport: r.transport, url: r.url, headersSecretId: r.headersSecretId } : null;
+}
+
+/** Private/LAN MCP servers are refused unless the owner enabled `mcp_allow_private_hosts`. */
+async function checkUrl(url: string): Promise<void> {
+  const allowPrivate = (await getSetting<boolean>('mcp_allow_private_hosts').catch(() => false)) === true;
+  if (allowPrivate) {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('MCP URL must be http(s)');
+    return;
+  }
+  await assertPublicUrl(url);
+}
+
+async function baseHeaders(server: McpServerConfig, session?: Session): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'Accept': 'application/json, text/event-stream',
+    Accept: 'application/json, text/event-stream',
   };
-  if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+  if (session) {
+    headers['MCP-Protocol-Version'] = session.protocolVersion;
+    if (session.id) headers['Mcp-Session-Id'] = session.id;
+  }
   if (server.headersSecretId) {
-    const secret = await resolveSecretForHost('mcp:' + server.headersSecretId, host);
-    if (secret) headers.Authorization = `Bearer ${secret}`;
+    const secret = await resolveSecretRef(server.headersSecretId, new URL(server.url).hostname);
+    if (secret) headers.Authorization = /^(bearer|basic|token)\s/i.test(secret) ? secret : `Bearer ${secret}`;
   }
   return headers;
 }
 
-async function readSse(body: ReadableStream<Uint8Array> | null): Promise<AsyncIterable<string>> {
-  if (!body) return (async function* () {})();
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  return {
-    async *[Symbol.asyncIterator]() {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, idx).trim();
-          buffer = buffer.slice(idx + 1);
-          if (line.startsWith('data:')) yield line.slice(5).trim();
-        }
+/** Read a JSON-RPC response with the given id from a JSON or SSE body. */
+async function readResponse(res: Response, id: number, signal?: AbortSignal): Promise<any> {
+  const ct = res.headers.get('content-type') ?? '';
+  if (ct.includes('text/event-stream')) {
+    if (!res.body) throw new Error('MCP: empty SSE body');
+    for await (const data of readSse(res.body, signal)) {
+      if (!data) continue;
+      let msg: any;
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        continue;
       }
-    },
-  };
+      for (const m of Array.isArray(msg) ? msg : [msg]) {
+        if (m && m.id === id && ('result' in m || 'error' in m)) return m; // readSse cancels the stream on return
+      }
+    }
+    throw new Error('MCP: stream ended without a response');
+  }
+  const json: any = await res.json();
+  const list = Array.isArray(json) ? json : [json];
+  return list.find((m) => m?.id === id) ?? json;
 }
 
-export interface McpSession {
-  server: McpServerConfig;
-  sessionId?: string;
-}
-
-/** Initialize a session with an MCP server (returns a session that can be reused). */
-export async function mcpInitialize(server: McpServerConfig): Promise<McpSession> {
-  const host = new URL(server.url).hostname;
-  const headers = await buildHeaders(server, host);
+async function initialize(server: McpServerConfig, signal?: AbortSignal): Promise<Session> {
+  await checkUrl(server.url);
+  const id = rpcId++;
   const res = await fetch(server.url, {
     method: 'POST',
-    headers,
-    body: JSON.stringify(jsonRpc(1, 'initialize', {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: 'aegis', version: '1.0.0' },
-    })),
+    headers: await baseHeaders(server),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method: 'initialize',
+      params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'aegis', version: '1.1.0' } },
+    }),
+    signal,
   });
   if (!res.ok) throw new Error(`MCP initialize HTTP ${res.status}`);
   const sessionId = res.headers.get('mcp-session-id') ?? undefined;
-  const json: any = await res.json();
-  if (json.error) throw new Error(json.error.message ?? 'MCP initialize error');
-  // after initialize, send notifications/initialized (fire-and-forget)
-  if (sessionId) {
-    const h2 = await buildHeaders(server, host, sessionId);
-    fetch(server.url, {
-      method: 'POST',
-      headers: h2,
-      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }),
-    }).catch(() => {});
-  }
-  return { server, sessionId };
+  const msg = await readResponse(res, id, signal);
+  if (msg?.error) throw new Error(msg.error.message ?? 'MCP initialize error');
+  const session: Session = { id: sessionId, protocolVersion: msg?.result?.protocolVersion ?? PROTOCOL_VERSION, at: Date.now() };
+  await fetch(server.url, {
+    method: 'POST',
+    headers: await baseHeaders(server, session),
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    signal,
+  })
+    .then((r) => r.body?.cancel())
+    .catch(() => {});
+  sessions.set(server.id, session);
+  return session;
 }
 
-export async function mcpRequest(
-  server: McpServerConfig,
-  method: string,
-  params?: unknown,
-  timeoutMs = 30_000,
-): Promise<unknown> {
-  // Always initialize first to get a valid session
-  const session = await mcpInitialize(server);
-  const host = new URL(server.url).hostname;
-  const headers = await buildHeaders(server, host, session.sessionId);
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), timeoutMs);
-  try {
+async function getSession(server: McpServerConfig, signal?: AbortSignal): Promise<Session> {
+  const s = sessions.get(server.id);
+  if (s && Date.now() - s.at < SESSION_TTL_MS) return s;
+  return initialize(server, signal);
+}
+
+export async function mcpRequest(server: McpServerConfig, method: string, params?: unknown, timeoutMs = 60_000, outerSignal?: AbortSignal): Promise<unknown> {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const session = await getSession(server, signal);
+    const id = rpcId++;
     const res = await fetch(server.url, {
       method: 'POST',
-      headers,
-      body: JSON.stringify(jsonRpc(1, method, params)),
-      signal: abort.signal,
+      headers: await baseHeaders(server, session),
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? {} }),
+      signal,
     });
-    if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
-    const ct = res.headers.get('content-type') ?? '';
-    if (ct.includes('text/event-stream')) {
-      // SSE stream: collect data lines and parse last JSON
-      let lastJson: any;
-      const sse = await readSse(res.body);
-      for await (const line of sse) {
-        if (!line) continue;
-        try {
-          const parsed = JSON.parse(line);
-          if (parsed.error) throw new Error(parsed.error.message ?? 'MCP SSE error');
-          if (parsed.result && !parsed.id) continue; // stream continuation event
-          lastJson = parsed;
-        } catch (e) {
-          if ((e as Error).message.startsWith('MCP')) throw e;
-        }
-      }
-      if (lastJson?.error) throw new Error(lastJson.error.message ?? 'MCP error');
-      return lastJson?.result;
+    // 404 with a session id = session expired on the server: re-initialize once.
+    if (res.status === 404 && session.id && attempt === 0) {
+      sessions.delete(server.id);
+      await res.body?.cancel();
+      continue;
     }
-    const json: any = await res.json();
-    if (json.error) throw new Error(json.error.message ?? 'MCP error');
-    return json.result;
-  } finally {
-    clearTimeout(timer);
+    if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
+    session.at = Date.now();
+    const msg = await readResponse(res, id, signal);
+    if (msg?.error) throw new Error(msg.error.message ?? 'MCP error');
+    return msg?.result;
   }
+  throw new Error('MCP session could not be re-established');
 }
 
 export async function mcpListTools(server: McpServerConfig): Promise<any[]> {
-  const result: any = await mcpRequest(server, 'tools/list');
-  return result?.tools ?? [];
+  const out: any[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 10; page++) {
+    const result: any = await mcpRequest(server, 'tools/list', cursor ? { cursor } : {});
+    out.push(...(result?.tools ?? []));
+    cursor = result?.nextCursor;
+    if (!cursor) break;
+  }
+  return out;
 }
 
-export async function mcpCallTool(
-  server: McpServerConfig,
-  name: string,
-  args: unknown,
-): Promise<{ content: string; isError?: boolean }> {
-  const result: any = await mcpRequest(server, 'tools/call', { name, arguments: args });
+export async function mcpCallTool(server: McpServerConfig, name: string, args: unknown, signal?: AbortSignal): Promise<{ content: string; isError?: boolean }> {
+  const result: any = await mcpRequest(server, 'tools/call', { name, arguments: args ?? {} }, 120_000, signal);
   const text = (result?.content ?? [])
-    .map((c: any) => c.text ?? c.content ?? JSON.stringify(c))
+    .map((c: any) => (c.type === 'text' ? c.text : c.type === 'resource' ? (c.resource?.text ?? c.resource?.uri ?? '') : `[${c.type ?? 'content'}]`))
     .join('\n');
-  return { content: text, isError: result?.isError ?? false };
+  const structured = result?.structuredContent ? `\n${JSON.stringify(result.structuredContent).slice(0, 4000)}` : '';
+  return { content: (text || '(no content)') + structured, isError: result?.isError ?? false };
 }
 
-export { mcpServers };
+// ── expose remote tools to the model ────────────────────────────────────────
+function slug(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 20) || 'server';
+}
+
+let toolCache: { at: number; tools: Tool[] } | null = null;
+const TOOL_CACHE_MS = 5 * 60 * 1000;
+
+export function invalidateMcpToolCache(): void {
+  toolCache = null;
+  sessions.clear();
+}
+
+async function remoteTools(): Promise<Tool[]> {
+  if (toolCache && Date.now() - toolCache.at < TOOL_CACHE_MS) return toolCache.tools;
+  const out: Tool[] = [];
+  for (const server of await listMcpServers()) {
+    try {
+      for (const t of await mcpListTools(server)) {
+        const name = `mcp__${slug(server.name)}__${String(t.name).replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 64);
+        out.push({
+          name,
+          description: `[MCP ${server.name}] ${t.description ?? t.name}`.slice(0, 1000),
+          schema: (t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : { type: 'object', properties: {} }) as Record<string, unknown>,
+          // Annotations are hints from the remote server, not guarantees: always gate.
+          permission: 'dangerous',
+          async run(input, ctx) {
+            const r = await mcpCallTool(server, t.name, input, ctx.signal);
+            return { ok: !r.isError, content: r.content, isError: r.isError };
+          },
+        });
+      }
+    } catch (err) {
+      logger.warn({ err, server: server.name }, 'MCP tools/list failed');
+    }
+  }
+  toolCache = { at: Date.now(), tools: out };
+  return out;
+}
+
+registerToolProvider(remoteTools);

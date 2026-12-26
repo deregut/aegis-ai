@@ -1,11 +1,22 @@
 name = "aegis-ai"
 main = "src/worker.ts"
-compatibility_date = "2025-08-01"
+compatibility_date = "2025-09-01"
+# nodejs_compat provides the small Node APIs some dependencies probe for.
+# The app itself never reads `process` at module scope (see src/env.ts).
+compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
-# Map the Node `pg`-backed client to the Neon HTTP edge client for the Worker
-# bundle, so node-postgres (which needs TCP net/tls sockets) never enters the
-# Worker bundle. Both relative specifier forms appear across src/.
+# The web UI (npm run build -w web) is served by Workers Static Assets.
+# /api/* always goes to the Worker; any other unknown path gets index.html.
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+# Map the Node `pg` client to the Neon HTTP client for the Worker bundle, so
+# node-postgres (TCP sockets) never enters it. Every import site uses one of
+# these two specifiers.
 [alias]
 "../db/client.js" = "./src/db/edge-client.ts"
 "./db/client.js" = "./src/db/edge-client.ts"
@@ -13,15 +24,15 @@ workers_dev = true
 "dotenv" = "./edge-stubs/dotenv-config.js"
 
 [vars]
-AUTO_MIGRATE = "false"
+AUTO_MIGRATE = "false" # run `npm run db:migrate` from CI/your machine before deploying
 NODE_ENV = "production"
 
-# Cron trigger: run the scheduler tick every 30 minutes. The tick is guarded
-# by CRON_SECRET when invoked over HTTP; Cron Triggers call the exported
-# scheduled() handler directly.
+# Scheduler/task tick. Cron Triggers call the exported scheduled() handler.
+# Standard 5-field cron (Cloudflare does not accept a seconds field).
 [triggers]
-crons = ["0 */30 * * * *"]
+crons = ["*/5 * * * *"]
 
-# Placeholder for real secrets. Provide via `wrangler secret put` in CI/release.
-# DATABASE_URL, S3_*, ENCRYPTION_KEY, SESSION_SECRET, OWNER_PASSWORD,
-# CRON_SECRET, CORS_ORIGIN.
+# Secrets (set with `wrangler secret put <NAME>`):
+#   DATABASE_URL, S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY,
+#   ENCRYPTION_KEY, SESSION_SECRET, OWNER_PASSWORD
+# Optional: S3_REGION, CORS_ORIGIN, CRON_SECRET, LOG_LEVEL

@@ -3,28 +3,29 @@ import { knowledgeBases, knowledgeChunks } from '../db/schema.js';
 import { eq, sql } from 'drizzle-orm';
 import { registerTool } from './registry.js';
 import { embedTexts } from '../llm/embeddings.js';
+import { cosineDistance } from '../lib/vector.js';
+import { rowsOf } from '../lib/sqlutil.js';
 import { logger } from '../lib/logger.js';
 
 /**
- * Hybrid search: pgvector cosine (HNSW) + tsvector full-text, fused with RRF
- * (Reciprocal Rank Fusion). Optional rerank via configured reranker provider.
+ * Hybrid search: pgvector cosine (per-dimension HNSW) + tsvector full-text
+ * (GIN index on to_tsvector('simple', search_text)), fused with Reciprocal
+ * Rank Fusion. Optional rerank via the configured reranker.
  */
 
+const CJK = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+const CJK_RUN = /([\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]+)/;
+
+/** CJK runs become overlapping bigrams (app-side, so Postgres needs no extension). */
 function cjkBigrams(text: string): string {
-  // For CJK, generate app-side bigrams so Neon needs no extra extension and
-  // tsvector full-text works for Chinese/Japanese/Korean.
-  const cjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
-  if (!cjk.test(text)) return text;
+  if (!CJK.test(text)) return text;
   const out: string[] = [];
-  // Keep non-CJK words as-is
-  const segments = text.split(/([\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+)/);
-  for (const seg of segments) {
-    if (cjk.test(seg)) {
-      for (let i = 0; i < seg.length - 1; i++) out.push(seg.slice(i, i + 2));
+  for (const seg of text.split(CJK_RUN)) {
+    if (!seg) continue;
+    if (CJK.test(seg)) {
       if (seg.length === 1) out.push(seg);
-    } else if (seg.trim()) {
-      out.push(seg);
-    }
+      for (let i = 0; i < seg.length - 1; i++) out.push(seg.slice(i, i + 2));
+    } else if (seg.trim()) out.push(seg.trim());
   }
   return out.join(' ');
 }
@@ -33,106 +34,167 @@ export function buildSearchText(content: string): string {
   return cjkBigrams(content.toLowerCase());
 }
 
-async function hybridSearch(opts: {
-  kbId: string;
-  query: string;
-  topK: number;
-}): Promise<{ id: string; content: string; sourceName: string; score: number }[]> {
+/**
+ * OR-query over the normalised tokens, safe to pass to to_tsquery: every
+ * token is reduced to letters/digits/CJK and quoted, so user input can never
+ * produce tsquery syntax errors.
+ */
+export function buildTsQuery(query: string): string {
+  const tokens = buildSearchText(query)
+    .split(/\s+/)
+    .map((t) => t.replace(/[^\p{L}\p{N}]/gu, ''))
+    .filter((t) => t.length > 0)
+    .slice(0, 64);
+  return [...new Set(tokens)].map((t) => `'${t}'`).join(' | ');
+}
+
+/** Paragraph-aware chunking (~maxChars with overlap). */
+export function chunkText(text: string, maxChars = 1500, overlap = 150): string[] {
+  const clean = text.replace(/\r\n/g, '\n').trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < clean.length) {
+    let end = Math.min(start + maxChars, clean.length);
+    if (end < clean.length) {
+      const para = clean.lastIndexOf('\n\n', end);
+      const sentence = Math.max(clean.lastIndexOf('. ', end), clean.lastIndexOf('。', end), clean.lastIndexOf('\n', end));
+      const cut = para > start + maxChars / 2 ? para : sentence > start + maxChars / 2 ? sentence + 1 : end;
+      end = cut;
+    }
+    chunks.push(clean.slice(start, end).trim());
+    if (end >= clean.length) break;
+    start = Math.max(end - overlap, start + 1);
+  }
+  return chunks.filter(Boolean);
+}
+
+/** Insert chunks for a KB, embedding them when a provider is configured. */
+export async function ingestChunks(
+  kbId: string,
+  chunks: { sourceName: string; content: string; chunkIndex?: number; tokens?: number; meta?: unknown }[],
+): Promise<{ ingested: number; embedded: boolean; dim?: number; warning?: string }> {
+  const items = chunks.filter((c) => c && typeof c.content === 'string' && c.content.trim());
+  if (!items.length) return { ingested: 0, embedded: false };
+  let vectors: (number[] | null)[] = items.map(() => null);
+  let dim: number | undefined;
+  let warning: string | undefined;
+  try {
+    const r = await embedTexts(items.map((c) => c.content));
+    vectors = r.vectors;
+    dim = r.dim;
+    await db.update(knowledgeBases).set({ embeddingDim: r.dim }).where(eq(knowledgeBases.id, kbId));
+  } catch (e) {
+    warning = `stored without embeddings (full-text search only): ${(e as Error).message}`;
+    logger.warn({ err: e, kbId }, 'kb ingest: embedding failed');
+  }
+  await db.insert(knowledgeChunks).values(
+    items.map((c, i) => ({
+      kbId,
+      sourceName: String(c.sourceName ?? 'untitled'),
+      chunkIndex: Number.isInteger(c.chunkIndex) ? Number(c.chunkIndex) : i,
+      content: c.content,
+      searchText: buildSearchText(c.content),
+      tokens: Number(c.tokens) || Math.ceil(c.content.length / 4),
+      meta: (c.meta ?? null) as any,
+      embedding: vectors[i] as any,
+    })),
+  );
+  return { ingested: items.length, embedded: vectors.every(Boolean), dim, warning };
+}
+
+type Hit = { id: string; content: string; sourceName: string; rank: number };
+
+async function hybridSearch(opts: { kbId: string; query: string; topK: number }): Promise<{ id: string; content: string; sourceName: string; score: number }[]> {
   const { kbId, query, topK } = opts;
-  const searchText = buildSearchText(query);
+  const pool = Math.max(topK * 4, 20);
 
-  // vector candidates
-  let vecRows: { id: string; content: string; sourceName: string; rank: number }[] = [];
+  let vecRows: Hit[] = [];
   try {
-    const { vectors } = await embedTexts([query]);
-    const v = vectors[0];
-    const raw = await db.execute(
-      sql`SELECT id, content, source_name
-          FROM knowledge_chunks
-          WHERE kb_id = ${kbId} AND embedding IS NOT NULL
-          ORDER BY embedding <=> ${'[' + v.join(',') + ']'}::vector
-          LIMIT ${Math.max(topK * 4, 20)}`,
+    const v = (await embedTexts([query], 'query')).vectors[0];
+    const { distance, filter } = cosineDistance(sql`embedding`, v);
+    const raw = rowsOf(
+      await db.execute(sql`SELECT id, content, source_name FROM knowledge_chunks
+          WHERE kb_id = ${kbId} AND ${filter}
+          ORDER BY ${distance} LIMIT ${pool}`),
     );
-    vecRows = (raw as unknown as any[]).map((r, i) => ({ id: String(r.id), content: String(r.content), sourceName: String(r.source_name), rank: i + 1 }));
+    vecRows = raw.map((r, i) => ({ id: String(r.id), content: String(r.content), sourceName: String(r.source_name), rank: i + 1 }));
   } catch (e) {
-    logger.warn({ e }, 'vector search failed');
+    logger.warn({ err: e }, 'vector search failed');
   }
 
-  // tsvector candidates
-  let tsRows: { id: string; content: string; sourceName: string; rank: number }[] = [];
-  try {
-    const raw = await db.execute(
-      sql`SELECT id, content, source_name
-          FROM knowledge_chunks
-          WHERE kb_id = ${kbId} AND search_text ILIKE ${'%' + query.toLowerCase() + '%'}
-          ORDER BY ts_rank(to_tsvector('simple', search_text), plainto_tsquery('simple', ${searchText})) DESC
-          LIMIT ${Math.max(topK * 4, 20)}`,
-    );
-    tsRows = (raw as unknown as any[]).map((r, i) => ({ id: String(r.id), content: String(r.content), sourceName: String(r.source_name), rank: i + 1 }));
-  } catch (e) {
-    logger.warn({ e }, 'tsvector search failed');
+  let tsRows: Hit[] = [];
+  const tsq = buildTsQuery(query);
+  if (tsq) {
+    try {
+      const raw = rowsOf(
+        await db.execute(sql`SELECT id, content, source_name,
+              ts_rank(to_tsvector('simple', search_text), to_tsquery('simple', ${tsq})) AS rank
+            FROM knowledge_chunks
+            WHERE kb_id = ${kbId} AND to_tsvector('simple', search_text) @@ to_tsquery('simple', ${tsq})
+            ORDER BY rank DESC LIMIT ${pool}`),
+      );
+      tsRows = raw.map((r, i) => ({ id: String(r.id), content: String(r.content), sourceName: String(r.source_name), rank: i + 1 }));
+    } catch (e) {
+      logger.warn({ err: e }, 'tsvector search failed');
+    }
   }
 
-  // RRF fusion
   const K = 60;
   const scores = new Map<string, { content: string; sourceName: string; score: number }>();
-  const add = (rows: { id: string; content: string; sourceName: string; rank: number }[]) => {
+  for (const rows of [vecRows, tsRows]) {
     for (const r of rows) {
       const cur = scores.get(r.id);
       const contribution = 1 / (K + r.rank);
       if (cur) cur.score += contribution;
       else scores.set(r.id, { content: r.content, sourceName: r.sourceName, score: contribution });
     }
-  };
-  add(vecRows);
-  add(tsRows);
-
+  }
   const fused = [...scores.entries()]
     .sort((a, b) => b[1].score - a[1].score)
     .map(([id, v]) => ({ id, content: v.content, sourceName: v.sourceName, score: v.score }));
 
-  // optional rerank via configured reranker provider
-  try {
-    const { getEnabledProviders } = await import('../settings/providers.js');
-    const rrs = await getEnabledProviders('rerank');
-    if (rrs.length) {
-      const cfg: any = rrs[0];
-      const { rerankDocuments } = await import('../llm/rerank.js');
-      const reranked = await rerankDocuments(
-        { query, documents: fused.map((f) => ({ id: f.id, content: f.content })), topN: topK },
-        { provider: cfg.provider, model: cfg.model, baseUrl: cfg.baseUrl, vaultSecret: cfg.vaultSecret },
-      );
-      const byId = new Map(fused.map((f) => [f.id, f]));
-      return reranked.map((r) => {
-        const orig = byId.get(r.id);
-        return { id: r.id, content: r.content, sourceName: orig?.sourceName ?? '', score: r.score };
-      });
+  if (fused.length > 1) {
+    try {
+      const { getEnabledProviders } = await import('../settings/providers.js');
+      const rrs = await getEnabledProviders('rerank');
+      if (rrs.length) {
+        const cfg: any = rrs[0];
+        const { rerankDocuments } = await import('../llm/rerank.js');
+        const candidates = fused.slice(0, pool);
+        const reranked = await rerankDocuments(
+          { query, documents: candidates.map((f) => ({ id: f.id, content: f.content })), topN: topK },
+          { provider: cfg.provider, model: cfg.model, baseUrl: cfg.baseUrl, vaultSecret: cfg.vaultSecret },
+        );
+        const byId = new Map(candidates.map((f) => [f.id, f]));
+        return reranked.slice(0, topK).map((r) => ({ id: r.id, content: r.content, sourceName: byId.get(r.id)?.sourceName ?? '', score: r.score }));
+      }
+    } catch (e) {
+      logger.warn({ err: e }, 'rerank step failed');
     }
-  } catch (e) {
-    logger.warn({ e }, 'rerank step failed');
   }
-
   return fused.slice(0, topK);
 }
 
 registerTool({
   name: 'kb_search',
-  description: 'Semantic + full-text search over the knowledge base (RAG). Search a project KB (or the global KB).',
+  description: 'Semantic + full-text search over a knowledge base (RAG). Defaults to the current project\'s knowledge base.',
   schema: {
     type: 'object',
     properties: {
       query: { type: 'string' },
-      kbId: { type: 'string', description: 'optional knowledge base id; defaults to project KB' },
-      topK: { type: 'integer', description: 'default 5' },
+      kbId: { type: 'string', description: 'optional knowledge base id; defaults to the project KB' },
+      topK: { type: 'integer', description: 'default 5, max 20' },
     },
     required: ['query'],
   },
   permission: 'readonly',
   readonly: true,
   async run(input, ctx) {
-    const query = String(input.query);
-    const topK = Math.min(Number(input.topK) || 5, 20);
-    let kbId: string | undefined = input.kbId as string | undefined;
+    const query = String(input.query ?? '');
+    const topK = Math.min(Math.max(Number(input.topK) || 5, 1), 20);
+    let kbId = typeof input.kbId === 'string' && input.kbId ? input.kbId : undefined;
     if (!kbId && ctx.projectId) {
       const [kb] = await db.select().from(knowledgeBases).where(eq(knowledgeBases.projectId, ctx.projectId)).limit(1);
       kbId = kb?.id;
@@ -140,7 +202,7 @@ registerTool({
     if (!kbId) return { ok: false, content: 'No knowledge base found for this context.', isError: true };
     const results = await hybridSearch({ kbId, query, topK });
     if (!results.length) return { ok: true, content: '(no KB matches)' };
-    const out = results.map((r, i) => `[${i + 1}] (${r.sourceName}) ${r.content.slice(0, 500)}`);
+    const out = results.map((r, i) => `[${i + 1}] (${r.sourceName}) ${r.content.slice(0, 800)}`);
     return { ok: true, content: out.join('\n\n'), data: results };
   },
 });

@@ -1,8 +1,9 @@
-import { toolDefs, executeTool, type ToolContext } from '../tools/registry.js';
+import { tools, executeTool, isReadonlyTool, type Tool, type ToolContext } from '../tools/registry.js';
+import type { PermissionMode } from '../permissions/gate.js';
 
 export interface McpRequest {
   jsonrpc: '2.0';
-  id: string | number;
+  id?: string | number | null;
   method: string;
   params?: Record<string, unknown>;
 }
@@ -14,83 +15,68 @@ export interface McpResponse {
   error?: { code: number; message: string };
 }
 
-const SERVER_INFO = {
-  name: 'aegis',
-  version: '1.0.0',
-};
+const SERVER_INFO = { name: 'aegis', version: '1.1.0' };
+const SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
-const PROTOCOL_VERSION = '2025-06-18';
+/** Built-in tools an external client may use in `mode` (never approval-gated ones below root). */
+function allowed(t: Tool, mode: PermissionMode): boolean {
+  if (mode === 'readonly') return isReadonlyTool(t);
+  if (mode === 'smart') return t.permission !== 'dangerous';
+  return true;
+}
 
-function toMcpTool(def: { name: string; description: string; parameters: Record<string, unknown> }) {
+function toMcpTool(def: Tool) {
+  const p = def.schema as { properties?: Record<string, unknown>; required?: string[] };
   return {
     name: def.name,
     description: def.description,
-    inputSchema: {
-      type: 'object',
-      properties: (def.parameters as any)?.properties ?? {},
-      ...(def.parameters as any)?.required ? { required: (def.parameters as any).required } : {},
-    },
+    inputSchema: { type: 'object', properties: p?.properties ?? {}, ...(p?.required ? { required: p.required } : {}) },
   };
 }
 
 /**
- * Handle a single MCP JSON-RPC request. Returns a response (or undefined for
- * notifications). `ctx` is passed through to executed tools.
+ * Handle one MCP JSON-RPC message (notifications return undefined).
+ * `mode` caps what external clients may run (dangerous tools are only
+ * available in root mode, because nobody can answer an approval mid-request).
  */
-export async function handleMcpRequest(req: McpRequest, ctx?: Partial<ToolContext>): Promise<McpResponse | undefined> {
+export async function handleMcpRequest(req: McpRequest, ctx: Partial<ToolContext> & { mode: PermissionMode }): Promise<McpResponse | undefined> {
+  const isNotification = req.id === undefined || req.id === null;
   const base: McpResponse = { jsonrpc: '2.0', id: req.id ?? null };
-
   switch (req.method) {
     case 'initialize': {
-      const protocolVersion = (req.params as any)?.protocolVersion ?? PROTOCOL_VERSION;
-      return {
-        ...base,
-        result: {
-          protocolVersion,
-          capabilities: { tools: {} },
-          serverInfo: SERVER_INFO,
-        },
-      };
+      const asked = String((req.params as any)?.protocolVersion ?? '');
+      const protocolVersion = SUPPORTED.includes(asked) ? asked : SUPPORTED[0];
+      return { ...base, result: { protocolVersion, capabilities: { tools: { listChanged: false } }, serverInfo: SERVER_INFO } };
     }
-    case 'notifications/initialized':
-    case 'notifications/cancelled':
-    case 'notifications/progress':
-      // notifications have no id and no response
-      return undefined;
+    case 'ping':
+      return isNotification ? undefined : { ...base, result: {} };
     case 'tools/list': {
-      const defs = toolDefs();
+      const defs = [...tools.values()].filter((t) => allowed(t, ctx.mode));
       return { ...base, result: { tools: defs.map(toMcpTool) } };
     }
     case 'tools/call': {
       const name = String((req.params as any)?.name ?? '');
       const args = ((req.params as any)?.arguments ?? {}) as Record<string, unknown>;
-      if (!name) {
-        return { ...base, error: { code: -32602, message: 'tool name required' } };
-      }
-      const result = await executeTool(name, args, {
-        projectId: ctx?.projectId ?? null,
-        agentId: ctx?.agentId ?? null,
-        conversationId: ctx?.conversationId ?? null,
-        signal: ctx?.signal,
-      });
+      if (!name) return { ...base, error: { code: -32602, message: 'tool name required' } };
+      const tool = tools.get(name);
+      if (!tool || !allowed(tool, ctx.mode)) return { ...base, error: { code: -32602, message: `tool not available: ${name}` } };
+      const result = await executeTool(
+        name,
+        args,
+        { projectId: ctx.projectId ?? null, agentId: null, conversationId: null, signal: ctx.signal, approvalTimeoutMs: 0, mode: ctx.mode },
+        ctx.mode,
+      );
       return {
         ...base,
         result: {
-          content: [
-            {
-              type: 'text',
-              text: result.content,
-              ...(result.isError ? { isError: true } : {}),
-            },
-          ],
-          isError: result.isError ?? false,
-          structuredContent: result.data ?? undefined,
+          content: [{ type: 'text', text: result.content }],
+          isError: !result.ok,
+          ...(result.data !== undefined ? { structuredContent: typeof result.data === 'object' && !Array.isArray(result.data) ? result.data : { data: result.data } } : {}),
         },
       };
     }
-    case 'ping':
-      return { ...base, result: {} };
     default:
-      return { ...base, error: { code: -32601, message: `Method not found: ${req.method}` } };
+      if (req.method?.startsWith('notifications/')) return undefined;
+      return isNotification ? undefined : { ...base, error: { code: -32601, message: `Method not found: ${req.method}` } };
   }
 }

@@ -1,51 +1,77 @@
 import { Hono } from 'hono';
 import { setCookie, deleteCookie } from 'hono/cookie';
 import { db } from '../db/client.js';
-import { owners, settings } from '../db/schema.js';
-import { eq } from 'drizzle-orm';
+import { owners } from '../db/schema.js';
+import { eq, sql } from 'drizzle-orm';
 import { pbkdf2Hash, verifyPbkdf2 } from '../lib/crypto.js';
 import { createSession, SESSION_COOKIE, cookieOptions } from './session.js';
-import { logger } from '../lib/logger.js';
+import { ensureOwner, invalidateOwnerCache } from './owner.js';
+import { clientIp, lockedFor, recordFailure, recordSuccess } from './throttle.js';
 
-export const authRoutes = new Hono();
+/** Routes that must work without a session. */
+export const publicAuthRoutes = new Hono();
 
-interface KeyPayload {
-  password: string;
-}
-
-async function ensureOwner() {
-  const existing = await db.select().from(owners);
-  if (existing.length > 0) return existing[0];
-  const { hash, salt } = await pbkdf2Hash(process.env.OWNER_PASSWORD ?? 'change-me-strong-password');
-  const [owner] = await db.insert(owners).values({ passwordHash: hash, salt }).returning();
-  await db.insert(settings).values({ key: 'onboarded', value: true }).onConflictDoNothing();
-  logger.info('owner created on first run');
-  return owner;
-}
-
-authRoutes.get('/me', async (c) => {
-  const ownerId = c.get('ownerId' as never) as string;
-  return c.json({ authed: true, ownerId });
-});
-
-authRoutes.post('/login', async (c) => {
-  const body = await c.req.json<KeyPayload>().catch(() => null);
-  const password = body?.password;
-  if (!password) {
-    c.status(400);
-    return c.json({ error: 'password required' });
+publicAuthRoutes.post('/login', async (c) => {
+  const ip = clientIp((n) => c.req.header(n));
+  const wait = await lockedFor(ip);
+  if (wait > 0) {
+    c.header('Retry-After', String(wait));
+    return c.json({ error: 'too many attempts, try again later', retryAfter: wait }, 429);
   }
+  const body = await c.req.json<{ password?: unknown }>().catch(() => null);
+  const password = typeof body?.password === 'string' ? body.password : '';
+  if (!password) return c.json({ error: 'password required' }, 400);
   const owner = await ensureOwner();
   const ok = await verifyPbkdf2(password, owner.salt, owner.passwordHash);
   if (!ok) {
-    c.status(401);
-    return c.json({ error: 'invalid credentials' });
+    await recordFailure(ip);
+    return c.json({ error: 'invalid credentials' }, 401);
   }
-  setCookie(c, SESSION_COOKIE, await createSession(owner.id), cookieOptions());
+  await recordSuccess(ip);
+  setCookie(c, SESSION_COOKIE, await createSession(owner.id, undefined, owner.sessionVersion), cookieOptions());
   return c.json({ ok: true });
 });
 
-authRoutes.post('/logout', async (c) => {
-  deleteCookie(c, SESSION_COOKIE);
+publicAuthRoutes.post('/logout', async (c) => {
+  deleteCookie(c, SESSION_COOKIE, { path: '/' });
+  return c.json({ ok: true });
+});
+
+/** Routes that require a session (mounted after the auth middleware). */
+export const privateAuthRoutes = new Hono();
+
+privateAuthRoutes.get('/me', (c) => {
+  const ownerId = c.get('ownerId' as never) as string;
+  return c.json({ authed: true, ownerId, via: c.get('authVia' as never) });
+});
+
+/** Change the owner password. Invalidates every existing session, then re-issues one. */
+privateAuthRoutes.post('/password', async (c) => {
+  const body = await c.req.json<{ current?: unknown; next?: unknown }>().catch(() => null);
+  const current = typeof body?.current === 'string' ? body.current : '';
+  const next = typeof body?.next === 'string' ? body.next : '';
+  if (next.length < 12) return c.json({ error: 'new password must be at least 12 characters' }, 400);
+  const owner = await ensureOwner();
+  if (!(await verifyPbkdf2(current, owner.salt, owner.passwordHash))) {
+    await recordFailure(clientIp((n) => c.req.header(n)));
+    return c.json({ error: 'current password is wrong' }, 401);
+  }
+  const { hash, salt } = await pbkdf2Hash(next);
+  const [row] = await db
+    .update(owners)
+    .set({ passwordHash: hash, salt, sessionVersion: sql`${owners.sessionVersion} + 1` })
+    .where(eq(owners.id, owner.id))
+    .returning();
+  invalidateOwnerCache();
+  setCookie(c, SESSION_COOKIE, await createSession(owner.id, undefined, row.sessionVersion), cookieOptions());
+  return c.json({ ok: true });
+});
+
+/** Revoke every session (including this one). */
+privateAuthRoutes.post('/logout-all', async (c) => {
+  const ownerId = c.get('ownerId' as never) as string;
+  await db.update(owners).set({ sessionVersion: sql`${owners.sessionVersion} + 1` }).where(eq(owners.id, ownerId));
+  invalidateOwnerCache();
+  deleteCookie(c, SESSION_COOKIE, { path: '/' });
   return c.json({ ok: true });
 });

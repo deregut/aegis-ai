@@ -1,803 +1,1056 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, asc, desc, sql, ne, isNull, isNotNull, like } from 'drizzle-orm';
-import { runTurn, ChatStreamEvent } from '../chat/engine.js';
-import { presignPut, presignGet, multipartStart, multipartPresignPart, multipartComplete, multipartAbort } from '../storage/storage.js';
-import { createSecret, updateSecret, deleteSecret, listSecrets } from '../vault/vault.js';
+import { eq, and, asc, desc, sql, isNull, inArray } from 'drizzle-orm';
+import { runTurn, walkChain, type ChainRow, type RunTurnInput } from '../chat/engine.js';
+import {
+  presignPut,
+  presignGet,
+  multipartStart,
+  multipartPresignPart,
+  multipartComplete,
+  multipartAbort,
+  isUserObjectKey,
+  newObjectKey,
+  getObjectStream,
+} from '../storage/storage.js';
+import { createSecret, updateSecret, deleteSecret, listSecrets, normalizeDomains } from '../vault/vault.js';
 import { createBackup, listBackups, restoreBackup } from '../backup/backup.js';
-import { getUsageSummary, getSpendCaps, setSpendCap, isOverCap } from '../usage/usage.js';
+import { getUsageSummary, getSpendCaps, setSpendCap, clearSpendCap, isOverCap } from '../usage/usage.js';
 import { listPendingApprovals, decideApproval } from '../permissions/approvals.js';
-import { listAgents, createAgent, dispatchTask, claimTasks, completeTask, createGroupChat, addGroupMessage, listGroupMessages, roundRobinNext } from '../console/console.js';
-import { listMcpServers, mcpListTools, mcpCallTool } from '../mcp/client.js';
-import { startScheduler } from '../scheduler/scheduler.js';
-import { computeNextRun, type CronRule } from '../scheduler/cron.js';
-import { logger } from '../lib/logger.js';
+import { normalizeMode } from '../permissions/gate.js';
+import {
+  listAgents,
+  createAgent,
+  dispatchTask,
+  runPendingTasks,
+  createGroupChat,
+  addGroupMessage,
+  listGroupMessages,
+  nextSpeaker,
+  groupChatStep,
+  resolveMentions,
+} from '../console/console.js';
+import { listMcpServers, getMcpServer, mcpListTools, mcpCallTool, invalidateMcpToolCache } from '../mcp/client.js';
+import { computeNextRun, validateRule, type CronRule } from '../scheduler/cron.js';
+import { registerUploadedFile, restoreFileVersion, softDeleteFile, normalizeFolderPath } from '../files/service.js';
+import { ingestChunks, chunkText } from '../tools/kb.js';
+import { saveMemory } from '../tools/memory.js';
+import { upsertSkill, validateSkillName, validateSkillFiles } from '../tools/skills.js';
+import { escapeLike, rowsOf } from '../lib/sqlutil.js';
+import { randomToken, sha256Hex } from '../lib/crypto.js';
+import { VERSION_INFO } from './version.js';
 
 export const apiRoutes = new Hono();
 
-/** Parse JSON body; defaults to {} on empty/parse failure. */
-async function jsonBody(c: { req: { json(): Promise<unknown> } }): Promise<Record<string, any>> {
-  const raw = await c.req.json().catch(() => null);
-  return (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
+// ── helpers ──────────────────────────────────────────────────────────────────
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class HttpError extends Error {
+  constructor(public status: 400 | 401 | 403 | 404 | 409 | 413 | 422 | 502, message: string) {
+    super(message);
+  }
 }
+
+apiRoutes.onError((err, c) => {
+  if (err instanceof HttpError) return c.json({ error: err.message }, err.status);
+  if (err instanceof z.ZodError) return c.json({ error: 'invalid request', issues: err.issues.map((i) => `${i.path.join('.')}: ${i.message}`) }, 400);
+  throw err; // app-level handler logs and returns 500
+});
+
+/** Every `:id` must be a UUID (otherwise Postgres raises and we'd answer 500). */
+function idParam(c: Context): string {
+  const id = c.req.param('id') ?? '';
+  if (!UUID_RE.test(id)) throw new HttpError(404, 'not found');
+  return id;
+}
+
+async function body<T extends z.ZodTypeAny>(c: Context, schemaDef: T): Promise<z.infer<T>> {
+  const raw = await c.req.json().catch(() => ({}));
+  return schemaDef.parse(raw ?? {});
+}
+
+function sse(c: Context, gen: AsyncGenerator<unknown>, abort: AbortController) {
+  return streamSSE(c, async (stream) => {
+    stream.onAbort(() => abort.abort());
+    try {
+      for await (const ev of gen) await stream.writeSSE({ data: JSON.stringify(ev) });
+    } catch (e) {
+      await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: (e as Error).message }) });
+    }
+    await stream.writeSSE({ data: JSON.stringify({ type: 'stream_end' }) });
+  });
+}
+
+const zUuid = z.string().regex(UUID_RE, 'must be a uuid');
+const zUuidOrNull = zUuid.nullable().optional();
+const zMode = z.enum(['readonly', 'smart', 'root']);
 
 // ── conversations ────────────────────────────────────────────────────────────
 apiRoutes.get('/conversations', async (c) => {
-  const rows = await db.select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt));
+  const projectId = c.req.query('projectId');
+  const limit = Math.min(Number(c.req.query('limit')) || 200, 1000);
+  const where = projectId && UUID_RE.test(projectId) ? eq(schema.conversations.projectId, projectId) : undefined;
+  const rows = await db.select().from(schema.conversations).where(where).orderBy(desc(schema.conversations.updatedAt)).limit(limit);
   return c.json(rows);
 });
 
 apiRoutes.post('/conversations', async (c) => {
-  const body = await jsonBody(c);
-  const [row] = await db.insert(schema.conversations).values({ projectId: body.projectId ?? null, title: body.title ?? 'New chat' }).returning();
+  const b = await body(c, z.object({ projectId: zUuidOrNull, title: z.string().max(200).optional() }));
+  const [row] = await db.insert(schema.conversations).values({ projectId: b.projectId ?? null, title: b.title || 'New chat' }).returning();
   return c.json(row, 201);
 });
 
+apiRoutes.patch('/conversations/:id', async (c) => {
+  const b = await body(c, z.object({ title: z.string().min(1).max(200).optional(), projectId: zUuidOrNull }));
+  const [row] = await db
+    .update(schema.conversations)
+    .set({ ...(b.title ? { title: b.title } : {}), ...(b.projectId !== undefined ? { projectId: b.projectId } : {}), updatedAt: new Date() })
+    .where(eq(schema.conversations.id, idParam(c)))
+    .returning();
+  if (!row) throw new HttpError(404, 'not found');
+  return c.json(row);
+});
+
+apiRoutes.delete('/conversations/:id', async (c) => {
+  await db.delete(schema.conversations).where(eq(schema.conversations.id, idParam(c)));
+  return c.json({ ok: true });
+});
+
+/** Messages, oldest first. `?leaf=<id>` returns just that branch; paginate with `limit` + `before` (orderNum). */
 apiRoutes.get('/conversations/:id/messages', async (c) => {
-  const id = c.req.param('id');
-  const rows = await db.select().from(schema.messages).where(eq(schema.messages.conversationId, id)).orderBy(asc(schema.messages.orderNum));
-  return c.json(rows);
+  const id = idParam(c);
+  const leaf = c.req.query('leaf');
+  if (leaf && UUID_RE.test(leaf)) {
+    const all = (await db.select().from(schema.messages).where(eq(schema.messages.conversationId, id))) as unknown as ChainRow[];
+    return c.json(walkChain(all, leaf));
+  }
+  const limit = Math.min(Number(c.req.query('limit')) || 1000, 5000);
+  const before = Number(c.req.query('before'));
+  const where = Number.isFinite(before) && before > 0
+    ? and(eq(schema.messages.conversationId, id), sql`${schema.messages.orderNum} < ${before}`)
+    : eq(schema.messages.conversationId, id);
+  const rows = await db.select().from(schema.messages).where(where).orderBy(desc(schema.messages.orderNum)).limit(limit);
+  return c.json(rows.reverse());
+});
+
+/** Markdown export of one branch (defaults to the newest message's branch). */
+apiRoutes.get('/conversations/:id/export', async (c) => {
+  const id = idParam(c);
+  const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, id));
+  if (!conv) throw new HttpError(404, 'not found');
+  const all = (await db.select().from(schema.messages).where(eq(schema.messages.conversationId, id))) as unknown as ChainRow[];
+  const leaf = c.req.query('leaf') ?? [...all].sort((a, b) => b.orderNum - a.orderNum)[0]?.id;
+  const chain = walkChain(all, leaf);
+  const md = [`# ${conv.title}`, '', ...chain.flatMap((m) => [`## ${m.role}${m.role === 'tool' && m.toolName ? ` (${m.toolName})` : ''}`, '', m.content || (m.toolCalls ? '```json\n' + JSON.stringify(m.toolCalls, null, 2) + '\n```' : ''), ''])].join('\n');
+  return c.body(md, 200, {
+    'Content-Type': 'text/markdown; charset=utf-8',
+    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(conv.title.slice(0, 80) || 'conversation')}.md`,
+  });
 });
 
 // ── chat streaming (SSE) ─────────────────────────────────────────────────────
-apiRoutes.post('/chat/:id', async (c) => {
-  const id = c.req.param('id');
-  const body = await jsonBody(c);
-  const content = String(body.content ?? '');
-  if (!content) { c.status(400); return c.json({ error: 'content required' }); }
-
-  const generator = runTurn({
-    conversationId: id,
-    parentId: body.parentId ?? null,
-    content,
-    model: body.model ?? undefined,
-    mode: body.mode ?? undefined,
-    maxSteps: body.maxSteps ?? undefined,
-    maxContextTokens: body.maxContextTokens ?? undefined,
-  });
-
-  return streamSSE(c, async (stream) => {
-    for await (const ev of generator) {
-      await stream.writeSSE({ data: JSON.stringify(ev) });
-    }
-    await stream.writeSSE({ data: JSON.stringify({ type: 'stream_end' }) });
-  });
+const chatBody = z.object({
+  content: z.string().min(1).max(200_000),
+  parentId: zUuidOrNull,
+  model: z.string().max(200).optional(),
+  mode: zMode.optional(),
+  agentId: zUuidOrNull,
+  maxSteps: z.number().int().positive().optional(),
+  maxContextTokens: z.number().int().min(2000).max(10_000_000).optional(),
 });
 
-// regenerate: rerun the last assistant turn
+apiRoutes.post('/chat/:id', async (c) => {
+  const b = await body(c, chatBody);
+  const abort = new AbortController();
+  c.req.raw.signal?.addEventListener('abort', () => abort.abort());
+  const input: RunTurnInput = {
+    conversationId: idParam(c),
+    parentId: b.parentId ?? null,
+    content: b.content,
+    model: b.model,
+    // The owner's own UI may pick a mode explicitly; API-token clients can only restrict.
+    mode: b.mode,
+    allowEscalation: c.get('authVia' as never) === 'session',
+    agentId: b.agentId ?? null,
+    maxSteps: b.maxSteps,
+    maxContextTokens: b.maxContextTokens,
+    signal: abort.signal,
+  };
+  return sse(c, runTurn(input), abort);
+});
+
+/**
+ * Regenerate: re-run from a user message, creating a NEW sibling branch (the
+ * old answer is kept). Body: { messageId?: assistant or user message id }.
+ * Defaults to the newest user message.
+ */
 apiRoutes.post('/conversations/:id/regenerate', async (c) => {
-  const id = c.req.param('id');
-  const messages_ = await db.select().from(schema.messages).where(eq(schema.messages.conversationId, id)).orderBy(desc(schema.messages.orderNum)).limit(1);
-  if (!messages_.length) { c.status(404); return c.json({ error: 'no messages' }); }
-  const last = messages_[0];
-  if (last.role !== 'assistant') { c.status(400); return c.json({ error: 'last message is not assistant' }); }
-  const parent = last.parentId ? await db.select().from(schema.messages).where(eq(schema.messages.id, last.parentId)) : [];
-  if (!parent.length) { c.status(400); return c.json({ error: 'no parent to regenerate' }); }
-  // delete the assistant + its tool children
-  const downline = await db.select().from(schema.messages).where(and(eq(schema.messages.conversationId, id), isNotNull(schema.messages.parentId)));
-  for (const m of downline) {
-    if (m.parentId === last.id) await db.delete(schema.messages).where(eq(schema.messages.id, m.id));
-  }
-  await db.delete(schema.messages).where(eq(schema.messages.id, last.id));
-  const generator = runTurn({ conversationId: id, parentId: parent[0].id, content: parent[0].content });
-  return streamSSE(c, async (stream) => {
-    for await (const ev of generator) await stream.writeSSE({ data: JSON.stringify(ev) });
-    await stream.writeSSE({ data: JSON.stringify({ type: 'stream_end' }) });
-  });
+  const id = idParam(c);
+  const b = await body(c, z.object({ messageId: zUuidOrNull, model: z.string().max(200).optional(), mode: zMode.optional() }));
+  const all = (await db.select().from(schema.messages).where(eq(schema.messages.conversationId, id))) as unknown as ChainRow[];
+  if (!all.length) throw new HttpError(404, 'no messages');
+  let start = b.messageId ? all.find((m) => m.id === b.messageId) : [...all].sort((a, z2) => z2.orderNum - a.orderNum)[0];
+  if (!start) throw new HttpError(404, 'message not found');
+  const chain = walkChain(all, start.id);
+  const userMsg = [...chain].reverse().find((m) => m.role === 'user');
+  if (!userMsg) throw new HttpError(400, 'no user message to regenerate from');
+  const abort = new AbortController();
+  c.req.raw.signal?.addEventListener('abort', () => abort.abort());
+  return sse(
+    c,
+    runTurn({
+      conversationId: id,
+      content: userMsg.content,
+      reuseUserMessageId: userMsg.id,
+      model: b.model,
+      mode: b.mode,
+      allowEscalation: c.get('authVia' as never) === 'session',
+      signal: abort.signal,
+    }),
+    abort,
+  );
+});
+
+/** Edit a user message: the edited text becomes a new sibling branch and is answered. */
+apiRoutes.post('/conversations/:id/edit', async (c) => {
+  const id = idParam(c);
+  const b = await body(c, z.object({ messageId: zUuid, content: z.string().min(1).max(200_000), model: z.string().optional(), mode: zMode.optional() }));
+  const [m] = await db.select().from(schema.messages).where(eq(schema.messages.id, b.messageId));
+  if (!m || m.conversationId !== id || m.role !== 'user') throw new HttpError(404, 'user message not found');
+  const abort = new AbortController();
+  c.req.raw.signal?.addEventListener('abort', () => abort.abort());
+  return sse(
+    c,
+    runTurn({ conversationId: id, parentId: m.parentId, content: b.content, model: b.model, mode: b.mode, allowEscalation: c.get('authVia' as never) === 'session', signal: abort.signal }),
+    abort,
+  );
 });
 
 // ── projects ─────────────────────────────────────────────────────────────────
-apiRoutes.get('/projects', async (c) => {
-  return c.json(await db.select().from(schema.projects));
+const projectFields = z.object({
+  name: z.string().min(1).max(200),
+  instructions: z.string().max(100_000),
+  defaultModel: z.string().max(200).nullable(),
+  permissionMode: zMode,
+  archived: z.boolean(),
 });
 
+apiRoutes.get('/projects', async (c) => c.json(await db.select().from(schema.projects).orderBy(asc(schema.projects.name))));
+
 apiRoutes.post('/projects', async (c) => {
-  const body = await jsonBody(c);
-  const [row] = await db.insert(schema.projects).values({ name: String(body.name ?? 'Project'), instructions: String(body.instructions ?? ''), defaultModel: body.defaultModel ?? null, permissionMode: body.permissionMode ?? 'smart' }).returning();
+  const b = await body(c, projectFields.partial().extend({ name: z.string().min(1).max(200).default('Project') }));
+  const [row] = await db
+    .insert(schema.projects)
+    .values({ name: b.name, instructions: b.instructions ?? '', defaultModel: b.defaultModel ?? null, permissionMode: b.permissionMode ?? 'smart', archived: b.archived ?? false })
+    .returning();
   return c.json(row, 201);
 });
 
-apiRoutes.patch('/projects/:id', async (c) => {
-  const id = c.req.param('id');
-  const body = await jsonBody(c);
-  const [row] = await db.update(schema.projects).set({ ...body, updatedAt: new Date() }).where(eq(schema.projects.id, id)).returning();
+const updateProject = async (c: Context) => {
+  const b = await body(c, projectFields.partial());
+  const [row] = await db.update(schema.projects).set({ ...b, updatedAt: new Date() }).where(eq(schema.projects.id, idParam(c))).returning();
+  if (!row) throw new HttpError(404, 'not found');
   return c.json(row);
-});
-apiRoutes.put('/projects/:id', async (c) => {
-  const id = c.req.param('id');
-  const body = await jsonBody(c);
-  const [row] = await db.update(schema.projects).set({ ...body, updatedAt: new Date() }).where(eq(schema.projects.id, id)).returning();
-  return c.json(row);
+};
+apiRoutes.patch('/projects/:id', updateProject);
+apiRoutes.put('/projects/:id', updateProject);
+
+apiRoutes.delete('/projects/:id', async (c) => {
+  await db.delete(schema.projects).where(eq(schema.projects.id, idParam(c)));
+  return c.json({ ok: true });
 });
 
 // ── settings (UI-configured, non-secret) ─────────────────────────────────────
+/** Keys the engine owns; the settings API never writes them. */
+const RESERVED_SETTING = /^(onboarded$|todos:|providers\.)/;
+
 apiRoutes.get('/settings', async (c) => {
   const rows = await db.select().from(schema.settings);
-  return c.json(Object.fromEntries(rows.map((r) => [r.key, r.value])));
+  return c.json(Object.fromEntries(rows.filter((r) => !r.key.startsWith('todos:')).map((r) => [r.key, r.value])));
 });
 
 apiRoutes.put('/settings', async (c) => {
-  const body = await jsonBody(c);
-  for (const [k, v] of Object.entries(body)) {
-    await db.insert(schema.settings).values({ key: k, value: v as object }).onConflictDoUpdate({ target: schema.settings.key, set: { value: v as object, updatedAt: new Date() } });
+  const b = await body(c, z.record(z.string().min(1).max(100), z.unknown()));
+  for (const [k, v] of Object.entries(b)) {
+    if (RESERVED_SETTING.test(k)) throw new HttpError(400, `setting "${k}" is managed elsewhere`);
+    if (JSON.stringify(v ?? null).length > 200_000) throw new HttpError(413, `setting "${k}" is too large`);
+  }
+  for (const [k, v] of Object.entries(b)) {
+    if (v === null) await db.delete(schema.settings).where(eq(schema.settings.key, k));
+    else
+      await db
+        .insert(schema.settings)
+        .values({ key: k, value: v as object })
+        .onConflictDoUpdate({ target: schema.settings.key, set: { value: v as object, updatedAt: new Date() } });
   }
   return c.json({ ok: true });
 });
 
 // ── files (object storage) ───────────────────────────────────────────────────
-apiRoutes.post('/files/presign', async (c) => {
-  const body = await jsonBody(c);
-  const key = String(body.key ?? `files/${crypto.randomUUID()}`);
-  const contentType = String(body.contentType ?? 'application/octet-stream');
-  const url = await presignPut(key, contentType);
-  return c.json({ url, key });
+const uploadReq = z.object({
+  filename: z.string().min(1).max(255),
+  contentType: z.string().max(200).optional(),
 });
+
+/** Presigned single PUT. The server picks the key; the browser must send the same Content-Type. */
+apiRoutes.post('/files/presign', async (c) => {
+  const b = await body(c, uploadReq.extend({ filename: z.string().min(1).max(255).default('file') }));
+  const contentType = b.contentType || 'application/octet-stream';
+  const key = newObjectKey(b.filename);
+  return c.json({ url: await presignPut(key, contentType), key, contentType });
+});
+
+apiRoutes.get('/files/upload-url', async (c) => {
+  const filename = c.req.query('filename') || 'file';
+  const contentType = c.req.query('contentType') || 'application/octet-stream';
+  const key = newObjectKey(filename);
+  return c.json({ url: await presignPut(key, contentType), key, contentType });
+});
+
+const completeReq = z.object({
+  key: z.string().refine(isUserObjectKey, 'invalid object key'),
+  filename: z.string().max(255).optional(),
+  name: z.string().max(255).optional(),
+  projectId: zUuidOrNull,
+  path: z.string().max(1000).optional(),
+  mime: z.string().max(200).optional(),
+});
+
+const completeUpload = async (c: Context) => {
+  const b = await body(c, completeReq);
+  try {
+    const row = await registerUploadedFile({ key: b.key, name: b.filename ?? b.name ?? b.key.split('/').pop()!, projectId: b.projectId ?? null, path: b.path, mime: b.mime });
+    return c.json(row, 201);
+  } catch (e) {
+    throw new HttpError(422, (e as Error).message);
+  }
+};
+apiRoutes.post('/files/complete', completeUpload);
+apiRoutes.post('/files', completeUpload);
 
 apiRoutes.post('/files/multipart/start', async (c) => {
-  const body = await jsonBody(c);
-  const key = String(body.key ?? `files/${crypto.randomUUID()}`);
-  const { uploadId } = await multipartStart(key, String(body.contentType ?? 'application/octet-stream'));
+  const b = await body(c, uploadReq);
+  const key = newObjectKey(b.filename);
+  const { uploadId } = await multipartStart(key, b.contentType || 'application/octet-stream');
   return c.json({ uploadId, key });
 });
-
 apiRoutes.post('/files/multipart/part', async (c) => {
-  const body = await jsonBody(c);
-  const url = await multipartPresignPart(String(body.key), String(body.uploadId), Number(body.partNumber));
-  return c.json({ url });
+  const b = await body(c, z.object({ key: z.string().refine(isUserObjectKey, 'invalid object key'), uploadId: z.string().min(1), partNumber: z.number().int().min(1).max(10000) }));
+  return c.json({ url: await multipartPresignPart(b.key, b.uploadId, b.partNumber) });
 });
-
 apiRoutes.post('/files/multipart/complete', async (c) => {
-  const body = await jsonBody(c);
-  await multipartComplete(String(body.key), String(body.uploadId), body.parts as { partNumber: number; etag: string }[]);
-  const [row] = await db.insert(schema.files).values({
-    name: String(body.name ?? body.key),
-    key: String(body.key),
-    bucket: process.env.S3_BUCKET!,
-    size: Number(body.size ?? 0),
-    mime: String(body.mime ?? 'application/octet-stream'),
-    projectId: body.projectId ?? null,
-    version: 1,
-  }).returning();
-  await db.insert(schema.fileVersions).values({ fileId: row.id, version: 1, key: row.key, size: row.size, mime: row.mime, operation: 'create' });
+  const b = await body(
+    c,
+    completeReq.extend({ uploadId: z.string().min(1), parts: z.array(z.object({ partNumber: z.number().int().min(1).max(10000), etag: z.string().min(1).max(200) })).min(1) }),
+  );
+  await multipartComplete(b.key, b.uploadId, b.parts);
+  const row = await registerUploadedFile({ key: b.key, name: b.filename ?? b.name ?? b.key.split('/').pop()!, projectId: b.projectId ?? null, path: b.path, mime: b.mime });
   return c.json(row, 201);
 });
-
-apiRoutes.post('/files', async (c) => {
-  // simple upload completion (non-multipart path)
-  const body = await jsonBody(c);
-  const [row] = await db.insert(schema.files).values({
-    name: String(body.name ?? body.key),
-    key: String(body.key ?? `files/${crypto.randomUUID()}`),
-    bucket: process.env.S3_BUCKET!,
-    size: Number(body.size ?? 0),
-    mime: String(body.mime ?? 'application/octet-stream'),
-    projectId: body.projectId ?? null,
-    version: 1,
-  }).returning();
-  await db.insert(schema.fileVersions).values({ fileId: row.id, version: 1, key: row.key, size: row.size, mime: row.mime, operation: 'create' });
-  return c.json(row, 201);
+apiRoutes.post('/files/multipart/abort', async (c) => {
+  const b = await body(c, z.object({ key: z.string().refine(isUserObjectKey, 'invalid object key'), uploadId: z.string().min(1) }));
+  await multipartAbort(b.key, b.uploadId);
+  return c.json({ ok: true });
 });
 
 apiRoutes.get('/files', async (c) => {
   const projectId = c.req.query('projectId');
-  const rows = projectId
-    ? await db.select().from(schema.files).where(and(eq(schema.files.projectId, projectId), isNull(schema.files.deletedAt)))
-    : await db.select().from(schema.files).where(isNull(schema.files.deletedAt));
-  return c.json(rows);
+  const where = projectId && UUID_RE.test(projectId) ? and(eq(schema.files.projectId, projectId), isNull(schema.files.deletedAt)) : isNull(schema.files.deletedAt);
+  return c.json(await db.select().from(schema.files).where(where).orderBy(asc(schema.files.path), asc(schema.files.name)));
 });
-
 apiRoutes.get('/files/:id/versions', async (c) => {
-  const id = c.req.param('id');
-  const rows = await db.select().from(schema.fileVersions).where(eq(schema.fileVersions.fileId, id)).orderBy(desc(schema.fileVersions.version));
+  const rows = await db.select().from(schema.fileVersions).where(eq(schema.fileVersions.fileId, idParam(c))).orderBy(desc(schema.fileVersions.version));
   return c.json(rows);
 });
-
+apiRoutes.post('/files/:id/restore', async (c) => {
+  const b = await body(c, z.object({ version: z.number().int().positive() }));
+  const row = await restoreFileVersion(idParam(c), b.version);
+  if (!row) throw new HttpError(404, 'version not found');
+  return c.json(row);
+});
 apiRoutes.get('/files/:id/download', async (c) => {
-  const id = c.req.param('id');
+  const id = idParam(c);
+  const [f] = await db.select().from(schema.files).where(eq(schema.files.id, id));
+  if (!f) throw new HttpError(404, 'file not found');
+  let key = f.key;
   const version = c.req.query('version');
-  let key: string;
   if (version) {
     const [v] = await db.select().from(schema.fileVersions).where(and(eq(schema.fileVersions.fileId, id), eq(schema.fileVersions.version, Number(version))));
-    if (!v) { c.status(404); return c.json({ error: 'version not found' }); }
+    if (!v) throw new HttpError(404, 'version not found');
     key = v.key;
-  } else {
-    const [f] = await db.select().from(schema.files).where(eq(schema.files.id, id));
-    if (!f) { c.status(404); return c.json({ error: 'file not found' }); }
-    key = f.key;
   }
-  const url = await presignGet(key);
+  const url = await presignGet(key, f.name);
+  if (c.req.query('redirect') === '1') return c.redirect(url, 302);
   return c.json({ url });
 });
-
 apiRoutes.delete('/files/:id', async (c) => {
-  const id = c.req.param('id');
-  const [f] = await db.select().from(schema.files).where(eq(schema.files.id, id));
-  if (!f) { c.status(404); return c.json({ error: 'not found' }); }
-  await db.update(schema.files).set({ deletedAt: new Date() }).where(eq(schema.files.id, id));
-  await db.insert(schema.fileVersions).values({ fileId: id, version: f.version + 1, key: f.key, size: f.size, mime: f.mime, operation: 'delete' });
+  const [f] = await db.select().from(schema.files).where(eq(schema.files.id, idParam(c)));
+  if (!f || f.deletedAt) throw new HttpError(404, 'not found');
+  await softDeleteFile(f);
   return c.json({ ok: true });
 });
 
 // ── folders (project directory tree) ─────────────────────────────────────────
+function inProject(col: typeof schema.folders.projectId | typeof schema.files.projectId, projectId: string | null) {
+  return projectId ? eq(col, projectId) : isNull(col);
+}
+
 apiRoutes.post('/folders', async (c) => {
-  const body = await jsonBody(c);
-  const name = String(body.name ?? '').trim();
-  if (!name) { c.status(400); return c.json({ error: 'name required' }); }
-  const projectId = body.projectId ?? null;
-  const parentId = body.parentId ?? null;
+  const b = await body(c, z.object({ name: z.string().min(1).max(200), projectId: zUuidOrNull, parentId: zUuidOrNull }));
+  const name = normalizeFolderPath(b.name);
+  if (!name || name.includes('/')) throw new HttpError(400, 'folder name must not contain "/"');
+  let projectId = b.projectId ?? null;
   let path = name;
-  if (parentId) {
-    const [parent] = await db.select().from(schema.folders).where(eq(schema.folders.id, parentId));
-    if (!parent) { c.status(404); return c.json({ error: 'parent not found' }); }
+  if (b.parentId) {
+    const [parent] = await db.select().from(schema.folders).where(eq(schema.folders.id, b.parentId));
+    if (!parent) throw new HttpError(404, 'parent not found');
+    projectId = parent.projectId;
     path = `${parent.path}/${name}`;
   }
-  const [row] = await db.insert(schema.folders).values({ name, projectId, parentId, path }).returning();
-  return c.json(row);
+  const [dupe] = await db.select({ id: schema.folders.id }).from(schema.folders).where(and(inProject(schema.folders.projectId, projectId), eq(schema.folders.path, path)));
+  if (dupe) throw new HttpError(409, 'folder already exists');
+  const [row] = await db.insert(schema.folders).values({ name, projectId, parentId: b.parentId ?? null, path }).returning();
+  return c.json(row, 201);
 });
-apiRoutes.get('/folders', async (c) => {
-  const projectId = c.req.query('projectId') ?? null;
-  const rows = projectId
-    ? await db.select().from(schema.folders).where(eq(schema.folders.projectId, projectId)).orderBy(asc(schema.folders.path))
-    : await db.select().from(schema.folders).orderBy(asc(schema.folders.path));
-  return c.json(rows);
-});
+
+async function listFolders(projectId: string | undefined) {
+  const where = projectId && UUID_RE.test(projectId) ? eq(schema.folders.projectId, projectId) : undefined;
+  return db.select().from(schema.folders).where(where).orderBy(asc(schema.folders.path));
+}
+apiRoutes.get('/folders', async (c) => c.json(await listFolders(c.req.query('projectId'))));
 apiRoutes.get('/folders/tree', async (c) => {
-  const projectId = c.req.query('projectId') ?? null;
-  const rows = projectId
-    ? await db.select().from(schema.folders).where(eq(schema.folders.projectId, projectId)).orderBy(asc(schema.folders.path))
-    : await db.select().from(schema.folders).orderBy(asc(schema.folders.path));
-  const children = new Map<string | null, any[]>();
+  const rows = await listFolders(c.req.query('projectId'));
+  const children = new Map<string | null, typeof rows>();
   for (const r of rows) {
     const key = r.parentId ?? null;
     if (!children.has(key)) children.set(key, []);
-    children.get(key)!.push({ ...r, children: [] });
+    children.get(key)!.push(r);
   }
-  const build = (pid: string | null): any[] =>
-    (children.get(pid) ?? []).map((n) => ({ ...n, children: build(n.id) }));
+  const build = (pid: string | null, depth = 0): unknown[] => (depth > 64 ? [] : (children.get(pid) ?? []).map((n) => ({ ...n, children: build(n.id, depth + 1) })));
   return c.json(build(null));
 });
+
+/** Rename: updates this folder, every descendant folder and every file below it — within the same project only. */
 apiRoutes.patch('/folders/:id', async (c) => {
-  const id = c.req.param('id');
-  const body = await jsonBody(c);
-  const [f] = await db.select().from(schema.folders).where(eq(schema.folders.id, id));
-  if (!f) { c.status(404); return c.json({ error: 'not found' }); }
-  const name = String(body.name ?? f.name).trim() || f.name;
-  const newPath = f.parentId
-    ? `${f.path.slice(0, f.path.lastIndexOf('/'))}/${name}`
-    : name;
-  await db.update(schema.folders).set({ name, path: newPath }).where(eq(schema.folders.id, id));
-  await db.update(schema.files)
-    .set({ path: sql`replace(path, ${f.path}, ${newPath})` })
-    .where(like(schema.files.path, `${f.path}/%`));
-  return c.json({ ok: true });
+  const b = await body(c, z.object({ name: z.string().min(1).max(200) }));
+  const [f] = await db.select().from(schema.folders).where(eq(schema.folders.id, idParam(c)));
+  if (!f) throw new HttpError(404, 'not found');
+  const name = normalizeFolderPath(b.name);
+  if (!name || name.includes('/')) throw new HttpError(400, 'folder name must not contain "/"');
+  const oldPath = f.path;
+  const newPath = f.path.includes('/') ? `${f.path.slice(0, f.path.lastIndexOf('/'))}/${name}` : name;
+  if (newPath === oldPath) return c.json(f);
+  const prefix = escapeLike(oldPath) + '/%';
+  const tail = sql`substr(path, ${oldPath.length + 1})`;
+  await db.update(schema.folders).set({ name, path: newPath }).where(eq(schema.folders.id, f.id));
+  await db
+    .update(schema.folders)
+    .set({ path: sql`${newPath} || ${tail}` })
+    .where(and(inProject(schema.folders.projectId, f.projectId), sql`path LIKE ${prefix} ESCAPE '\\'`));
+  await db
+    .update(schema.files)
+    .set({ path: sql`CASE WHEN path = ${oldPath} THEN ${newPath} ELSE ${newPath} || ${tail} END` })
+    .where(and(inProject(schema.files.projectId, f.projectId), sql`(path = ${oldPath} OR path LIKE ${prefix} ESCAPE '\\')`));
+  return c.json({ ...f, name, path: newPath });
 });
+
+/** Delete a folder, its sub-folders, and soft-delete the files inside (restorable). */
 apiRoutes.delete('/folders/:id', async (c) => {
-  const id = c.req.param('id');
-  const [f] = await db.select().from(schema.folders).where(eq(schema.folders.id, id));
-  if (!f) { c.status(404); return c.json({ error: 'not found' }); }
-  await db.execute(sql`DELETE FROM folders WHERE id = ${id} OR path LIKE ${f.path + '/%'} OR path = ${f.path}`);
-  return c.json({ ok: true });
+  const [f] = await db.select().from(schema.folders).where(eq(schema.folders.id, idParam(c)));
+  if (!f) throw new HttpError(404, 'not found');
+  const prefix = escapeLike(f.path) + '/%';
+  const inside = await db
+    .select()
+    .from(schema.files)
+    .where(and(inProject(schema.files.projectId, f.projectId), isNull(schema.files.deletedAt), sql`(path = ${f.path} OR path LIKE ${prefix} ESCAPE '\\')`));
+  for (const file of inside) await softDeleteFile(file);
+  await db
+    .delete(schema.folders)
+    .where(and(inProject(schema.folders.projectId, f.projectId), sql`(id = ${f.id} OR path LIKE ${prefix} ESCAPE '\\')`));
+  return c.json({ ok: true, filesDeleted: inside.length });
 });
 
 // ── knowledge bases ──────────────────────────────────────────────────────────
-apiRoutes.get('/knowledge-bases', async (c) => {
+const kbCreate = z.object({ name: z.string().min(1).max(200).default('KB'), projectId: zUuidOrNull, embeddingDim: z.number().int().positive().max(16000).optional() });
+const listKbs = async (c: Context) => {
   const projectId = c.req.query('projectId');
-  const rows = projectId ? await db.select().from(schema.knowledgeBases).where(eq(schema.knowledgeBases.projectId, projectId)) : await db.select().from(schema.knowledgeBases);
-  return c.json(rows);
-});
-
-apiRoutes.post('/knowledge-bases', async (c) => {
-  const body = await jsonBody(c);
-  const [row] = await db.insert(schema.knowledgeBases).values({ name: String(body.name ?? 'KB'), projectId: body.projectId ?? null, embeddingDim: Number(body.embeddingDim ?? 1536) }).returning();
+  const where = projectId && UUID_RE.test(projectId) ? eq(schema.knowledgeBases.projectId, projectId) : undefined;
+  return c.json(await db.select().from(schema.knowledgeBases).where(where));
+};
+const createKb = async (c: Context) => {
+  const b = await body(c, kbCreate);
+  const [row] = await db.insert(schema.knowledgeBases).values({ name: b.name, projectId: b.projectId ?? null, embeddingDim: b.embeddingDim ?? 1536 }).returning();
   return c.json(row, 201);
-});
-
-apiRoutes.post('/knowledge-bases/:id/ingest', async (c) => {
-  // body: { chunks: [{sourceName, content, chunkIndex, tokens}] }
-  const id = c.req.param('id');
-  const body = await jsonBody(c);
-  const chunks = body.chunks as { sourceName: string; content: string; chunkIndex: number; tokens?: number }[] ?? [];
-  let ingested = 0;
-  for (const ch of chunks) {
-    const { buildSearchText } = await import('../tools/kb.js');
-    await db.insert(schema.knowledgeChunks).values({
-      kbId: id,
-      sourceName: ch.sourceName,
-      chunkIndex: ch.chunkIndex,
-      content: ch.content,
-      searchText: buildSearchText(ch.content),
-      tokens: ch.tokens ?? 0,
-    });
-    ingested++;
-  }
-  return c.json({ ingested }, 201);
-});
-
-// ── memory ───────────────────────────────────────────────────────────────────
-apiRoutes.get('/memory', async (c) => {
-  const scope = c.req.query('scope') ?? 'global';
-  const rows = await db.select().from(schema.memories).where(eq(schema.memories.scope, scope)).orderBy(desc(schema.memories.createdAt)).limit(200);
-  return c.json(rows);
-});
-apiRoutes.get('/memories', async (c) => {
-  const scope = c.req.query('scope') ?? 'global';
-  const rows = await db.select().from(schema.memories).where(eq(schema.memories.scope, scope)).orderBy(desc(schema.memories.createdAt)).limit(200);
-  return c.json(rows);
-});
-
-// ── skills ───────────────────────────────────────────────────────────────────
-apiRoutes.get('/skills', async (c) => {
-  return c.json(await db.select().from(schema.skills));
-});
-
-apiRoutes.put('/skills', async (c) => {
-  const body = await jsonBody(c);
-  const name = String(body.name);
-  const skillMd = String(body.skillMd ?? '');
-  const descMatch = /^description:\s*(.+)$/m.exec(skillMd);
-  const existing = await db.select().from(schema.skills).where(eq(schema.skills.name, name));
-  if (existing.length) {
-    await db.update(schema.skills).set({ skillMd, description: descMatch?.[1] ?? existing[0].description, files: body.files ?? existing[0].files, updatedAt: new Date() }).where(eq(schema.skills.name, name));
-  } else {
-    await db.insert(schema.skills).values({ name, description: descMatch?.[1] ?? '', basePath: `skills/${name}`, skillMd, files: body.files ?? {} });
-  }
-  return c.json({ ok: true });
-});
-
-// ── MCP ──────────────────────────────────────────────────────────────────────
-apiRoutes.get('/mcp/servers', async (c) => {
-  return c.json(await listMcpServers());
-});
-
-apiRoutes.post('/mcp/servers', async (c) => {
-  const body = await jsonBody(c);
-  const [row] = await db.insert(schema.mcpServers).values({ name: String(body.name), transport: body.transport ?? 'http', url: String(body.url), headersSecretId: body.headersSecretId ?? null }).returning();
-  return c.json(row, 201);
-});
-
-apiRoutes.get('/mcp/servers/:id/tools', async (c) => {
-  const id = c.req.param('id');
-  const [server] = await db.select().from(schema.mcpServers).where(eq(schema.mcpServers.id, id));
-  if (!server) { c.status(404); return c.json({ error: 'not found' }); }
-  try {
-    const tools = await mcpListTools({ id: server.id, name: server.name, transport: server.transport, url: server.url, headersSecretId: server.headersSecretId });
-    return c.json(tools);
-  } catch (e) {
-    c.status(502);
-    return c.json({ error: (e as Error).message });
-  }
-});
-
-apiRoutes.post('/mcp/call', async (c) => {
-  const body = await jsonBody(c);
-  const [server] = await db.select().from(schema.mcpServers).where(eq(schema.mcpServers.id, String(body.serverId)));
-  if (!server) { c.status(404); return c.json({ error: 'server not found' }); }
-  try {
-    const result = await mcpCallTool({ id: server.id, name: server.name, transport: server.transport, url: server.url, headersSecretId: server.headersSecretId }, String(body.name), body.arguments ?? {});
-    return c.json(result);
-  } catch (e) {
-    c.status(502);
-    return c.json({ error: (e as Error).message });
-  }
-});
-
-// ── console: agents / tasks / group chats ───────────────────────────────────
-apiRoutes.get('/agents', async (c) => {
-  const rows = await listAgents();
-  return c.json({ items: rows, total: rows.length });
-});
-apiRoutes.post('/agents', async (c) => {
-  const body = await jsonBody(c);
-  return c.json(await createAgent({ name: String(body.name), projectId: body.projectId ?? null, instructions: String(body.instructions ?? ''), model: body.model ?? null, permissionMode: body.permissionMode ?? 'smart' }), 201);
-});
-
-apiRoutes.post('/tasks', async (c) => {
-  const body = await jsonBody(c);
-  const id = await dispatchTask({ agentId: String(body.agentId), description: String(body.description ?? ''), priority: Number(body.priority) || 0, dependsOn: body.dependsOn ?? [], concurrencyGroup: body.concurrencyGroup ?? null });
-  return c.json({ id }, 201);
-});
-
-apiRoutes.get('/tasks', async (c) => {
-  const rows = await db.select().from(schema.tasks).orderBy(desc(schema.tasks.createdAt)).limit(100);
-  return c.json({ items: rows, total: rows.length });
-});
-apiRoutes.post('/tasks/claim', async (c) => c.json(await claimTasks(3)));
-
-apiRoutes.post('/group-chats', async (c) => {
-  const body = await jsonBody(c);
-  return c.json(await createGroupChat({ name: String(body.name), mode: body.mode ?? 'round_robin', agentIds: body.agentIds ?? [] }), 201);
-});
-
-apiRoutes.get('/group-chats/:id/messages', async (c) => c.json(await listGroupMessages(c.req.param('id'))));
-apiRoutes.post('/group-chats/:id/messages', async (c) => {
-  const body = await jsonBody(c);
-  const msg = await addGroupMessage(c.req.param('id'), String(body.content), String(body.authorKind ?? 'user'), body.agentId, body.mentions ?? []);
-  return c.json(msg, 201);
-});
-apiRoutes.get('/group-chats/:id/next', async (c) => c.json({ agentId: await roundRobinNext(c.req.param('id')) }));
-
-// ── approvals ────────────────────────────────────────────────────────────────
-apiRoutes.get('/approvals/pending', async (c) => c.json(await listPendingApprovals()));
-apiRoutes.post('/approvals/:id/decide', async (c) => {
-  const body = await jsonBody(c);
-  const row = await decideApproval(c.req.param('id'), body.decision === 'deny' ? 'deny' : 'approve');
-  if (!row) { c.status(404); return c.json({ error: 'approval not found' }); }
-  return c.json(row);
-});
-
-// ── schedules ────────────────────────────────────────────────────────────────
-apiRoutes.get('/schedules', async (c) => c.json(await db.select().from(schema.schedules)));
-
-apiRoutes.post('/schedules', async (c) => {
-  const body = await jsonBody(c);
-  const kind = String(body.kind ?? 'once') as CronRule['kind'];
-  const cfg: CronRule = {
-    kind,
-    tz: String(body.tz ?? 'UTC'),
-    atTime: body.atTime ? new Date(String(body.atTime)) : undefined,
-    intervalMinutes: kind === 'interval' ? Number(body.intervalMinutes) || 60 : undefined,
-    hour: kind === 'daily' || kind === 'weekly' ? Number(body.hour) || 0 : undefined,
-    minute: kind === 'daily' || kind === 'weekly' ? Number(body.minute) || 0 : 0,
-    weekday: kind === 'weekly' ? Number(body.weekday) || 0 : undefined,
-    cronExpr: kind === 'cron' ? String(body.cronExpr) : undefined,
-  };
-  let next: Date;
-  try { next = computeNextRun(cfg, new Date()); } catch { next = new Date(Date.now() + 24 * 3600 * 1000); }
-  const [row] = await db.insert(schema.schedules).values({
-    name: String(body.name ?? 'schedule'),
-    kind: cfg.kind,
-    tz: cfg.tz,
-    atTime: cfg.atTime,
-    intervalMinutes: cfg.intervalMinutes,
-    hour: cfg.hour,
-    minute: cfg.minute,
-    weekday: cfg.weekday,
-    cronExpr: cfg.cronExpr,
-    payload: body.payload ?? {},
-    nextRunAt: next,
-    enabled: body.enabled !== false,
-  }).returning();
-  return c.json(row, 201);
-});
-
-apiRoutes.delete('/schedules/:id', async (c) => {
-  await db.delete(schema.schedules).where(eq(schema.schedules.id, c.req.param('id')));
-  return c.json({ ok: true });
-});
-
-// ── usage & caps ─────────────────────────────────────────────────────────────
-apiRoutes.get('/usage', async (c) => {
-  const summary = await getUsageSummary();
-  const today = new Date().toISOString().slice(0, 10);
-  const month = today.slice(0, 7);
-  const rawByDay: any = summary.byDay;
-  const byDay: any[] = Array.isArray(rawByDay) ? rawByDay : ((rawByDay as any)?.rows ?? []);
-  const todayCost = Number(byDay.filter((r) => String(r.day) === today).reduce((a, r) => a + Number(r.cost_usd || 0), 0));
-  const monthCost = Number(byDay.filter((r) => String(r.day).startsWith(month)).reduce((a, r) => a + Number(r.cost_usd || 0), 0));
-  return c.json({ ...summary, byDay, today: todayCost, month: monthCost, creditsLeft: 0 });
-});
-apiRoutes.get('/usage/caps', async (c) => c.json({ caps: await getSpendCaps(), status: await isOverCap() }));
-apiRoutes.post('/usage/caps', async (c) => {
-  const body = await jsonBody(c);
-  return c.json(await setSpendCap(String(body.scope ?? 'daily'), String(body.limitUsd ?? '1'), Number(body.warningPct) || 80));
-});
-
-// ── vault ────────────────────────────────────────────────────────────────────
-apiRoutes.get('/secrets', async (c) => c.json(await listSecrets()));
-apiRoutes.post('/secrets', async (c) => {
-  const body = await jsonBody(c);
-  try {
-    const domains = typeof body.allowedDomains === 'string' ? body.allowedDomains.split(',').map((s: string) => s.trim()).filter(Boolean) : (body.allowedDomains ?? []);
-    const secret = await createSecret({ name: String(body.name), kind: String(body.kind ?? 'generic'), value: String(body.value), allowedDomains: domains });
-    return c.json(secret, 201);
-  } catch (e) {
-    c.status(400);
-    return c.json({ error: (e as Error).message });
-  }
-});
-apiRoutes.patch('/secrets/:id', async (c) => {
-  const body = await jsonBody(c);
-  const secret = await updateSecret(c.req.param('id'), body);
-  if (!secret) { c.status(404); return c.json({ error: 'not found' }); }
-  return c.json(secret);
-});
-apiRoutes.delete('/secrets/:id', async (c) => {
-  await deleteSecret(c.req.param('id'));
-  return c.json({ ok: true });
-});
-
-// ── backup/restore ───────────────────────────────────────────────────────────
-apiRoutes.post('/backup', async (c) => {
-  try { return c.json(await createBackup()); }
-  catch (e) { c.status(500); return c.json({ error: (e as Error).message }); }
-});
-apiRoutes.get('/backup', async (c) => c.json(await listBackups()));
-apiRoutes.post('/backup/:id/restore', async (c) => {
-  const result = await restoreBackup(c.req.param('id'));
-  if (!result.ok) { c.status(400); return c.json(result); }
-  return c.json(result);
-});
-
-// ── management panel status ──────────────────────────────────────────────────
-apiRoutes.get('/panel/status', async (c) => {
-  const dbOk = await db.execute(sql`select 1 as ok`);
-  const counts: Record<string, number> = {};
-  for (const t of ['conversations', 'projects', 'files', 'knowledge_chunks', 'memories', 'skills', 'schedules', 'secrets']) {
-    try { const r = await db.execute(sql`select count(*)::int as n from ${sql.raw(t)}`); counts[t] = (r as unknown as any[])[0]?.n ?? 0; } catch { counts[t] = 0; }
-  }
-  return c.json({ ok: true, db: 'ok', counts, uptime: process.uptime(), version: '1.0.0' });
-});
-
-// ── compatibility aliases & extra routes (front-end parity) ──────────────────
-// projects
-apiRoutes.delete('/projects/:id', async (c) => {
-  await db.delete(schema.projects).where(eq(schema.projects.id, c.req.param('id')));
-  return c.json({ ok: true });
-});
-
-// files: front-end simple-upload flow
-apiRoutes.get('/files/upload-url', async (c) => {
-  const filename = c.req.query('filename') ?? 'file';
-  const key = `files/${Date.now()}-${filename}`;
-  const url = await presignPut(key, 'application/octet-stream');
-  return c.json({ url, key });
-});
-apiRoutes.post('/files/complete', async (c) => {
-  const body = await jsonBody(c);
-  const [row] = await db.insert(schema.files).values({
-    name: String(body.filename ?? body.name ?? body.key),
-    key: String(body.key ?? `files/${crypto.randomUUID()}`),
-    bucket: process.env.S3_BUCKET!,
-    size: Number(body.size ?? 0),
-    mime: String(body.mime ?? 'application/octet-stream'),
-    projectId: body.projectId ?? null,
-    version: 1,
-  }).returning();
-  await db.insert(schema.fileVersions).values({ fileId: row.id, version: 1, key: row.key, size: row.size, mime: row.mime, operation: 'create' });
-  return c.json(row, 201);
-});
-
-// knowledge bases: /kb aliases
-apiRoutes.get('/kb', async (c) => {
-  const rows = await db.select().from(schema.knowledgeBases);
-  return c.json(rows);
-});
-apiRoutes.post('/kb', async (c) => {
-  const body = await jsonBody(c);
-  const [row] = await db.insert(schema.knowledgeBases).values({ name: String(body.name ?? 'KB'), projectId: body.projectId ?? null, embeddingDim: Number(body.embeddingDim ?? 1536) }).returning();
-  return c.json(row, 201);
-});
+};
+apiRoutes.get('/knowledge-bases', listKbs);
+apiRoutes.get('/kb', listKbs);
+apiRoutes.post('/knowledge-bases', createKb);
+apiRoutes.post('/kb', createKb);
 apiRoutes.delete('/kb/:id', async (c) => {
-  await db.delete(schema.knowledgeBases).where(eq(schema.knowledgeBases.id, c.req.param('id')));
+  await db.delete(schema.knowledgeBases).where(eq(schema.knowledgeBases.id, idParam(c)));
   return c.json({ ok: true });
 });
+apiRoutes.delete('/knowledge-bases/:id', async (c) => {
+  await db.delete(schema.knowledgeBases).where(eq(schema.knowledgeBases.id, idParam(c)));
+  return c.json({ ok: true });
+});
+
+/** Ingest pre-chunked content ({ chunks }) or raw text ({ sourceName, text }) which is chunked server-side. */
+const ingest = async (c: Context) => {
+  const kbId = idParam(c);
+  const [kb] = await db.select({ id: schema.knowledgeBases.id }).from(schema.knowledgeBases).where(eq(schema.knowledgeBases.id, kbId));
+  if (!kb) throw new HttpError(404, 'knowledge base not found');
+  const b = await body(
+    c,
+    z.object({
+      chunks: z.array(z.object({ sourceName: z.string().max(500).default('untitled'), content: z.string().min(1).max(100_000), chunkIndex: z.number().int().optional(), tokens: z.number().int().optional() })).max(5000).optional(),
+      sourceName: z.string().max(500).optional(),
+      text: z.string().max(20_000_000).optional(),
+    }),
+  );
+  const chunks = b.chunks ?? (b.text ? chunkText(b.text).map((content, i) => ({ sourceName: b.sourceName ?? 'untitled', content, chunkIndex: i })) : []);
+  if (!chunks.length) throw new HttpError(400, 'chunks or text required');
+  return c.json(await ingestChunks(kbId, chunks), 201);
+};
+apiRoutes.post('/knowledge-bases/:id/ingest', ingest);
+apiRoutes.post('/kb/:id/ingest', ingest);
+
 apiRoutes.get('/kb/search', async (c) => {
   const query = c.req.query('query') ?? '';
   const kbId = c.req.query('kbId') ?? '';
-  if (!query || !kbId) return c.json([]);
+  if (!query || !UUID_RE.test(kbId)) return c.json([]);
   const { hybridSearch } = await import('../tools/kb.js');
-  const results = await hybridSearch({ kbId, query, topK: 6 });
-  return c.json(results.map((r) => ({ chunk: { content: r.content, score: r.score }, source: r.sourceName })));
+  const results = await hybridSearch({ kbId, query, topK: Math.min(Number(c.req.query('topK')) || 6, 20) });
+  return c.json(results.map((r) => ({ chunk: { id: r.id, content: r.content, score: r.score }, source: r.sourceName })));
 });
 
-// memory aliases
+// ── memory ───────────────────────────────────────────────────────────────────
+const listMemories = async (c: Context) => {
+  const scope = c.req.query('scope') ?? 'global';
+  const projectId = c.req.query('projectId');
+  const conds = [eq(schema.memories.scope, scope)];
+  if (projectId && UUID_RE.test(projectId)) conds.push(eq(schema.memories.projectId, projectId));
+  const rows = await db
+    .select({
+      id: schema.memories.id,
+      scope: schema.memories.scope,
+      projectId: schema.memories.projectId,
+      conversationId: schema.memories.conversationId,
+      content: schema.memories.content,
+      hasEmbedding: sql<boolean>`${schema.memories.embedding} IS NOT NULL`,
+      lastRecalledAt: schema.memories.lastRecalledAt,
+      createdAt: schema.memories.createdAt,
+      updatedAt: schema.memories.updatedAt,
+    })
+    .from(schema.memories)
+    .where(and(...conds))
+    .orderBy(desc(schema.memories.createdAt))
+    .limit(500);
+  return c.json(rows);
+};
+apiRoutes.get('/memory', listMemories);
+apiRoutes.get('/memories', listMemories);
 apiRoutes.post('/memories', async (c) => {
-  const body = await jsonBody(c);
-  const scope = String(body.scope ?? 'global');
-  let embedding: number[] | null = null;
-  try { const { embedTexts } = await import('../llm/embeddings.js'); embedding = (await embedTexts([String(body.content)])).vectors[0]; } catch {}
-  const [row] = await db.insert(schema.memories).values({ scope, content: String(body.content), projectId: body.projectId ?? null, conversationId: body.conversationId ?? null, embedding: embedding as any }).returning();
-  return c.json(row, 201);
+  const b = await body(c, z.object({ content: z.string().min(1).max(20_000), scope: z.enum(['global', 'project', 'conversation']).default('global'), projectId: zUuidOrNull, conversationId: zUuidOrNull }));
+  try {
+    const row = await saveMemory(b.content, b.scope, { projectId: b.projectId ?? null, conversationId: b.conversationId ?? null });
+    return c.json({ ...row, embedding: undefined, hasEmbedding: !!row.embedding }, 201);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
 });
 apiRoutes.delete('/memories/:id', async (c) => {
-  await db.delete(schema.memories).where(eq(schema.memories.id, c.req.param('id')));
+  await db.delete(schema.memories).where(eq(schema.memories.id, idParam(c)));
   return c.json({ ok: true });
 });
 
-// skills aliases
-apiRoutes.post('/skills', async (c) => {
-  const body = await jsonBody(c);
-  const name = String(body.name);
-  const description = String(body.description ?? '');
-  const existing = await db.select().from(schema.skills).where(eq(schema.skills.name, name));
-  if (existing.length) {
-    await db.update(schema.skills).set({ description, updatedAt: new Date() }).where(eq(schema.skills.name, name));
-  } else {
-    await db.insert(schema.skills).values({ name, description, basePath: `skills/${name}`, skillMd: `---\nname: ${name}\ndescription: ${description}\n---\n` });
+// ── skills ───────────────────────────────────────────────────────────────────
+apiRoutes.get('/skills', async (c) =>
+  c.json(await db.select({ id: schema.skills.id, name: schema.skills.name, description: schema.skills.description, updatedAt: schema.skills.updatedAt }).from(schema.skills).orderBy(asc(schema.skills.name))),
+);
+const saveSkill = async (c: Context) => {
+  const b = await body(c, z.object({ name: z.string().min(1).max(64), skillMd: z.string().max(500_000).optional(), description: z.string().max(2000).optional(), files: z.unknown().optional() }));
+  const name = (() => {
+    try {
+      return validateSkillName(b.name);
+    } catch (e) {
+      throw new HttpError(400, (e as Error).message);
+    }
+  })();
+  const md = b.skillMd ?? `---\nname: ${name}\ndescription: ${JSON.stringify(b.description ?? '')}\n---\n`;
+  let files: Record<string, string> | undefined;
+  try {
+    files = b.files === undefined ? undefined : validateSkillFiles(b.files);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
   }
-  return c.json({ ok: true });
-});
+  await upsertSkill(name, md, files);
+  return c.json({ ok: true, name });
+};
+apiRoutes.put('/skills', saveSkill);
+apiRoutes.post('/skills', saveSkill);
 apiRoutes.delete('/skills/:name', async (c) => {
   await db.delete(schema.skills).where(eq(schema.skills.name, c.req.param('name')));
   return c.json({ ok: true });
 });
 apiRoutes.get('/skills/:name/SKILL.md', async (c) => {
   const [skill] = await db.select().from(schema.skills).where(eq(schema.skills.name, c.req.param('name')));
-  if (!skill) { c.status(404); return c.json({ error: 'skill not found' }); }
-  return c.text(skill.skillMd, 200, { 'Content-Type': 'text/markdown' });
+  if (!skill) throw new HttpError(404, 'skill not found');
+  return c.text(skill.skillMd, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
 });
 
-// MCP aliases
-apiRoutes.get('/mcp', async (c) => c.json(await listMcpServers()));
-apiRoutes.post('/mcp', async (c) => {
-  const body = await jsonBody(c);
-  const [row] = await db.insert(schema.mcpServers).values({ name: String(body.name), transport: body.transport ?? 'http', url: String(body.url), headersSecretId: body.headersSecretId ?? null }).returning();
+// ── MCP (client side: remote servers) ────────────────────────────────────────
+const mcpCreate = z.object({ name: z.string().min(1).max(100), transport: z.enum(['http']).default('http'), url: z.string().url().max(2000), headersSecretId: zUuidOrNull, enabled: z.boolean().optional() });
+const createMcp = async (c: Context) => {
+  const b = await body(c, mcpCreate);
+  const [row] = await db.insert(schema.mcpServers).values({ name: b.name, transport: b.transport, url: b.url, headersSecretId: b.headersSecretId ?? null, enabled: b.enabled ?? true }).returning();
+  invalidateMcpToolCache();
   return c.json(row, 201);
+};
+const deleteMcp = async (c: Context) => {
+  await db.delete(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c)));
+  invalidateMcpToolCache();
+  return c.json({ ok: true });
+};
+apiRoutes.get('/mcp', async (c) => c.json(await db.select().from(schema.mcpServers).orderBy(asc(schema.mcpServers.name))));
+apiRoutes.get('/mcp/servers', async (c) => c.json(await listMcpServers()));
+apiRoutes.post('/mcp', createMcp);
+apiRoutes.post('/mcp/servers', createMcp);
+apiRoutes.delete('/mcp/:id', deleteMcp);
+apiRoutes.delete('/mcp/servers/:id', deleteMcp);
+apiRoutes.patch('/mcp/servers/:id', async (c) => {
+  const b = await body(c, mcpCreate.partial());
+  const [row] = await db.update(schema.mcpServers).set(b).where(eq(schema.mcpServers.id, idParam(c))).returning();
+  if (!row) throw new HttpError(404, 'not found');
+  invalidateMcpToolCache();
+  return c.json(row);
 });
-apiRoutes.delete('/mcp/servers/:id', async (c) => {
-  await db.delete(schema.mcpServers).where(eq(schema.mcpServers.id, c.req.param('id')));
+apiRoutes.get('/mcp/servers/:id/tools', async (c) => {
+  const server = await getMcpServer(idParam(c));
+  if (!server) throw new HttpError(404, 'not found');
+  try {
+    return c.json(await mcpListTools(server));
+  } catch (e) {
+    throw new HttpError(502, (e as Error).message);
+  }
+});
+/** Manual tool call from the UI (owner session only: a direct human action, not a model action). */
+apiRoutes.post('/mcp/call', async (c) => {
+  if (c.get('authVia' as never) !== 'session') throw new HttpError(403, 'only available from the web UI');
+  const b = await body(c, z.object({ serverId: zUuid, name: z.string().min(1).max(200), arguments: z.record(z.string(), z.unknown()).default({}) }));
+  const server = await getMcpServer(b.serverId);
+  if (!server) throw new HttpError(404, 'server not found');
+  try {
+    return c.json(await mcpCallTool(server, b.name, b.arguments));
+  } catch (e) {
+    throw new HttpError(502, (e as Error).message);
+  }
+});
+
+// ── console: agents / tasks / group chats ───────────────────────────────────
+const agentFields = z.object({
+  name: z.string().min(1).max(100),
+  projectId: zUuidOrNull,
+  instructions: z.string().max(100_000).default(''),
+  model: z.string().max(200).nullable().optional(),
+  permissionMode: zMode.default('smart'),
+  enabled: z.boolean().optional(),
+});
+apiRoutes.get('/agents', async (c) => {
+  const rows = await listAgents();
+  return c.json({ items: rows, total: rows.length });
+});
+apiRoutes.post('/agents', async (c) => {
+  const b = await body(c, agentFields);
+  return c.json(await createAgent({ ...b, projectId: b.projectId ?? null, model: b.model ?? null }), 201);
+});
+apiRoutes.patch('/agents/:id', async (c) => {
+  const b = await body(c, agentFields.partial());
+  const [row] = await db.update(schema.agents).set(b).where(eq(schema.agents.id, idParam(c))).returning();
+  if (!row) throw new HttpError(404, 'not found');
+  return c.json(row);
+});
+apiRoutes.delete('/agents/:id', async (c) => {
+  await db.delete(schema.agents).where(eq(schema.agents.id, idParam(c)));
   return c.json({ ok: true });
 });
 
-// approvals: { total }
+apiRoutes.post('/tasks', async (c) => {
+  const b = await body(
+    c,
+    z.object({
+      agentId: zUuid,
+      description: z.string().min(1).max(100_000),
+      projectId: zUuidOrNull,
+      priority: z.number().int().min(-1000).max(1000).optional(),
+      dependsOn: z.array(zUuid).max(100).optional(),
+      concurrencyGroup: z.string().max(100).optional(),
+    }),
+  );
+  const [agent] = await db.select({ id: schema.agents.id }).from(schema.agents).where(eq(schema.agents.id, b.agentId));
+  if (!agent) throw new HttpError(404, 'agent not found');
+  const id = await dispatchTask(b);
+  return c.json({ id }, 201);
+});
+apiRoutes.get('/tasks', async (c) => {
+  const limit = Math.min(Number(c.req.query('limit')) || 100, 500);
+  const rows = await db.select().from(schema.tasks).orderBy(desc(schema.tasks.createdAt)).limit(limit);
+  const [{ n }] = rowsOf<{ n: number }>(await db.execute(sql`SELECT count(*)::int AS n FROM tasks`));
+  return c.json({ items: rows, total: n });
+});
+/** Run queued tasks now (otherwise the scheduler tick / cron picks them up). */
+apiRoutes.post('/tasks/run', async (c) => c.json({ ran: await runPendingTasks(3) }));
+apiRoutes.post('/tasks/:id/cancel', async (c) => {
+  const [row] = await db
+    .update(schema.tasks)
+    .set({ status: 'cancelled', finishedAt: new Date(), leaseToken: null })
+    .where(and(eq(schema.tasks.id, idParam(c)), inArray(schema.tasks.status, ['pending', 'running'])))
+    .returning();
+  if (!row) throw new HttpError(404, 'no pending task with that id');
+  return c.json(row);
+});
+
+apiRoutes.get('/group-chats', async (c) => c.json(await db.select().from(schema.groupChats).orderBy(desc(schema.groupChats.createdAt))));
+apiRoutes.post('/group-chats', async (c) => {
+  const b = await body(c, z.object({ name: z.string().min(1).max(200), mode: z.enum(['round_robin', 'moderator', 'mention']).default('round_robin'), agentIds: z.array(zUuid).max(50).default([]), moderatedBy: zUuidOrNull }));
+  return c.json(await createGroupChat(b), 201);
+});
+apiRoutes.get('/group-chats/:id/messages', async (c) => c.json(await listGroupMessages(idParam(c))));
+apiRoutes.post('/group-chats/:id/messages', async (c) => {
+  const b = await body(c, z.object({ content: z.string().min(1).max(100_000) }));
+  const mentions = await resolveMentions(idParam(c), b.content);
+  return c.json(await addGroupMessage(idParam(c), b.content, 'user', undefined, mentions), 201);
+});
+apiRoutes.get('/group-chats/:id/next', async (c) => c.json({ agentId: await nextSpeaker(idParam(c)) }));
+/** Let the next agent speak (round robin / moderator / @mention). */
+apiRoutes.post('/group-chats/:id/step', async (c) => c.json(await groupChatStep(idParam(c))));
+
+// ── approvals (tool approvals + ask_user questions) ──────────────────────────
 apiRoutes.get('/approvals', async (c) => {
   const rows = await listPendingApprovals();
   return c.json({ items: rows, total: rows.length });
 });
-
-// schedules: PUT toggle
-apiRoutes.put('/schedules/:id', async (c) => {
-  const body = await jsonBody(c);
-  const [row] = await db.update(schema.schedules).set({ enabled: body.enabled !== false, ...(body.name ? { name: String(body.name) } : {}), ...(body.kind ? { kind: String(body.kind) } : {}) }).where(eq(schema.schedules.id, c.req.param('id'))).returning();
-  if (!row) { c.status(404); return c.json({ error: 'not found' }); }
+apiRoutes.get('/approvals/pending', async (c) => c.json(await listPendingApprovals()));
+apiRoutes.post('/approvals/:id/decide', async (c) => {
+  const b = await body(c, z.object({ decision: z.enum(['approve', 'deny']), answer: z.string().max(20_000).optional() }));
+  const row = await decideApproval(idParam(c), b.decision, b.answer);
+  if (!row) throw new HttpError(404, 'approval not found or already decided');
   return c.json(row);
 });
 
-// spend caps aliases
+// ── schedules ────────────────────────────────────────────────────────────────
+const scheduleBody = z.object({
+  name: z.string().min(1).max(200).default('schedule'),
+  kind: z.enum(['once', 'interval', 'daily', 'weekly', 'cron']).default('once'),
+  tz: z.string().max(100).default('UTC'),
+  atTime: z.string().datetime({ offset: true }).optional(),
+  intervalMinutes: z.number().int().min(1).max(527_040).optional(),
+  hour: z.number().int().min(0).max(23).optional(),
+  minute: z.number().int().min(0).max(59).optional(),
+  weekday: z.number().int().min(0).max(6).optional(),
+  cronExpr: z.string().max(200).optional(),
+  payload: z.object({ prompt: z.string().max(100_000).optional(), agentId: zUuidOrNull, projectId: zUuidOrNull, conversationId: zUuidOrNull }).passthrough().default({}),
+  enabled: z.boolean().default(true),
+});
+
+function toRule(b: z.infer<typeof scheduleBody>): CronRule {
+  return {
+    kind: b.kind,
+    tz: b.tz,
+    atTime: b.atTime ? new Date(b.atTime) : undefined,
+    intervalMinutes: b.kind === 'interval' ? (b.intervalMinutes ?? 60) : undefined,
+    hour: b.kind === 'daily' || b.kind === 'weekly' ? (b.hour ?? 0) : undefined,
+    minute: b.minute ?? 0,
+    weekday: b.kind === 'weekly' ? (b.weekday ?? 0) : undefined,
+    cronExpr: b.kind === 'cron' ? b.cronExpr : undefined,
+  };
+}
+
+function nextOrThrow(rule: CronRule): Date | null {
+  try {
+    validateRule(rule);
+    return computeNextRun(rule, new Date());
+  } catch (e) {
+    throw new HttpError(400, `invalid schedule: ${(e as Error).message}`);
+  }
+}
+
+apiRoutes.get('/schedules', async (c) => c.json(await db.select().from(schema.schedules).orderBy(asc(schema.schedules.nextRunAt))));
+apiRoutes.post('/schedules', async (c) => {
+  const b = await body(c, scheduleBody);
+  const rule = toRule(b);
+  const next = nextOrThrow(rule);
+  if (!next && b.kind === 'once') throw new HttpError(400, 'atTime is in the past');
+  const [row] = await db
+    .insert(schema.schedules)
+    .values({ name: b.name, kind: rule.kind, tz: rule.tz, atTime: rule.atTime, intervalMinutes: rule.intervalMinutes, hour: rule.hour, minute: rule.minute ?? 0, weekday: rule.weekday, cronExpr: rule.cronExpr, payload: b.payload, nextRunAt: next, enabled: b.enabled })
+    .returning();
+  return c.json(row, 201);
+});
+apiRoutes.put('/schedules/:id', async (c) => {
+  const id = idParam(c);
+  const [cur] = await db.select().from(schema.schedules).where(eq(schema.schedules.id, id));
+  if (!cur) throw new HttpError(404, 'not found');
+  const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const merged = scheduleBody.parse({
+    name: cur.name,
+    kind: cur.kind,
+    tz: cur.tz,
+    atTime: cur.atTime?.toISOString(),
+    intervalMinutes: cur.intervalMinutes ?? undefined,
+    hour: cur.hour ?? undefined,
+    minute: cur.minute,
+    weekday: cur.weekday ?? undefined,
+    cronExpr: cur.cronExpr ?? undefined,
+    payload: cur.payload ?? {},
+    enabled: cur.enabled,
+    ...raw,
+  });
+  const rule = toRule(merged);
+  const next = merged.enabled ? nextOrThrow(rule) : cur.nextRunAt;
+  const [row] = await db
+    .update(schema.schedules)
+    .set({ name: merged.name, kind: rule.kind, tz: rule.tz, atTime: rule.atTime ?? null, intervalMinutes: rule.intervalMinutes ?? null, hour: rule.hour ?? null, minute: rule.minute ?? 0, weekday: rule.weekday ?? null, cronExpr: rule.cronExpr ?? null, payload: merged.payload, enabled: merged.enabled && next !== null, nextRunAt: next })
+    .where(eq(schema.schedules.id, id))
+    .returning();
+  return c.json(row);
+});
+apiRoutes.delete('/schedules/:id', async (c) => {
+  await db.delete(schema.schedules).where(eq(schema.schedules.id, idParam(c)));
+  return c.json({ ok: true });
+});
+apiRoutes.get('/schedules/:id/runs', async (c) =>
+  c.json(await db.select().from(schema.jobRuns).where(eq(schema.jobRuns.scheduleId, idParam(c))).orderBy(desc(schema.jobRuns.startedAt)).limit(50)),
+);
+
+// ── usage & caps ─────────────────────────────────────────────────────────────
+apiRoutes.get('/usage', async (c) => {
+  const summary = await getUsageSummary();
+  const status = await isOverCap();
+  return c.json({ ...summary, today: status.spent.daily, month: status.spent.monthly, warnings: status.warnings, overCap: status.over });
+});
+apiRoutes.get('/usage/caps', async (c) => c.json({ caps: await getSpendCaps(), status: await isOverCap() }));
+apiRoutes.post('/usage/caps', async (c) => {
+  const b = await body(c, z.object({ scope: z.enum(['daily', 'monthly']), limitUsd: z.union([z.string(), z.number()]), warningPct: z.number().int().min(1).max(100).optional() }));
+  try {
+    return c.json(await setSpendCap(b.scope, String(b.limitUsd), b.warningPct ?? 80));
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+});
 apiRoutes.get('/spend-caps', async (c) => {
   const caps = await getSpendCaps();
-  const byScope: Record<string, any> = {};
-  for (const cap of caps) byScope[cap.scope] = cap;
-  return c.json({ daily: byScope.daily?.limitUsd != null ? Number(byScope.daily.limitUsd) : '', monthly: byScope.monthly?.limitUsd != null ? Number(byScope.monthly.limitUsd) : '', warningPct: byScope.daily?.warningPct ?? 80 });
+  const by = Object.fromEntries(caps.map((cap) => [cap.scope, cap]));
+  return c.json({
+    daily: by.daily ? Number(by.daily.limitUsd) : '',
+    monthly: by.monthly ? Number(by.monthly.limitUsd) : '',
+    warningPct: by.daily?.warningPct ?? by.monthly?.warningPct ?? 80,
+  });
 });
 apiRoutes.put('/spend-caps', async (c) => {
-  const body = await jsonBody(c);
-  if (body.daily !== undefined && body.daily !== null && body.daily !== '') await setSpendCap('daily', String(body.daily), Number(body.warningPct) || 80);
-  if (body.monthly !== undefined && body.monthly !== null && body.monthly !== '') await setSpendCap('monthly', String(body.monthly), Number(body.warningPct) || 80);
+  const b = await body(c, z.object({ daily: z.union([z.string(), z.number()]).nullable().optional(), monthly: z.union([z.string(), z.number()]).nullable().optional(), warningPct: z.number().int().min(1).max(100).optional() }));
+  for (const scope of ['daily', 'monthly'] as const) {
+    const v = b[scope];
+    if (v === undefined) continue;
+    if (v === null || v === '') await clearSpendCap(scope);
+    else {
+      try {
+        await setSpendCap(scope, String(v), b.warningPct ?? 80);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+    }
+  }
   return c.json({ ok: true });
 });
 
-// status alias
-apiRoutes.get('/status', async (c) => {
-  const dbOk = await db.execute(sql`select 1 as ok`).then(() => true).catch(() => false);
-  const counts: Record<string, number> = {};
-  for (const t of ['conversations', 'projects', 'files', 'knowledge_chunks', 'memories', 'skills', 'schedules', 'secrets']) {
-    try { const r = await db.execute(sql`select count(*)::int as n from ${sql.raw(t)}`); counts[t] = (r as unknown as any[])[0]?.n ?? 0; } catch { counts[t] = 0; }
+// ── vault ────────────────────────────────────────────────────────────────────
+const secretBody = z.object({
+  name: z.string().min(1).max(200),
+  kind: z.string().max(100).optional(),
+  value: z.string().min(1).max(100_000),
+  allowedDomains: z.union([z.string(), z.array(z.string())]).optional(),
+});
+apiRoutes.get('/secrets', async (c) => c.json(await listSecrets()));
+apiRoutes.post('/secrets', async (c) => {
+  const b = await body(c, secretBody);
+  try {
+    return c.json(await createSecret({ ...b, allowedDomains: normalizeDomains(b.allowedDomains ?? []) }), 201);
+  } catch (e) {
+    throw new HttpError(/unique|duplicate/i.test((e as Error).message) ? 409 : 400, (e as Error).message);
   }
-  return c.json({ ok: true, db: dbOk ? 'ok' : 'error', counts, uptime: process.uptime(), version: '1.0.0' });
+});
+apiRoutes.patch('/secrets/:id', async (c) => {
+  const b = await body(c, secretBody.partial());
+  const secret = await updateSecret(idParam(c), { ...b, allowedDomains: b.allowedDomains === undefined ? undefined : normalizeDomains(b.allowedDomains) });
+  if (!secret) throw new HttpError(404, 'not found');
+  return c.json(secret);
+});
+apiRoutes.delete('/secrets/:id', async (c) => {
+  if (!(await deleteSecret(idParam(c)))) throw new HttpError(404, 'not found');
+  return c.json({ ok: true });
 });
 
-// backup aliases (plural) + download
+// ── API tokens (Bearer auth for MCP / A2A / scripts) ─────────────────────────
+apiRoutes.get('/tokens', async (c) =>
+  c.json(await db.select({ id: schema.apiTokens.id, name: schema.apiTokens.name, prefix: schema.apiTokens.prefix, lastUsedAt: schema.apiTokens.lastUsedAt, createdAt: schema.apiTokens.createdAt }).from(schema.apiTokens).orderBy(desc(schema.apiTokens.createdAt))),
+);
+apiRoutes.post('/tokens', async (c) => {
+  if (c.get('authVia' as never) !== 'session') throw new HttpError(403, 'tokens can only be created from the web UI');
+  const b = await body(c, z.object({ name: z.string().min(1).max(100) }));
+  const token = `aeg_${randomToken(32)}`;
+  const [row] = await db.insert(schema.apiTokens).values({ name: b.name, tokenHash: await sha256Hex(token), prefix: token.slice(0, 10) }).returning();
+  // The plaintext token is shown exactly once.
+  return c.json({ id: row.id, name: row.name, prefix: row.prefix, token }, 201);
+});
+apiRoutes.delete('/tokens/:id', async (c) => {
+  await db.delete(schema.apiTokens).where(eq(schema.apiTokens.id, idParam(c)));
+  return c.json({ ok: true });
+});
+
+// ── backup/restore ───────────────────────────────────────────────────────────
+const doBackup = async (c: Context) => c.json({ ...(await createBackup()), ok: true });
+const doRestore = async (c: Context) => {
+  const b = await body(c, z.object({ confirm: z.literal(true, { error: 'pass {"confirm": true}: restore replaces all current data' }) }));
+  void b;
+  try {
+    return c.json({ ok: true, ...(await restoreBackup(idParam(c))) });
+  } catch (e) {
+    throw new HttpError(422, (e as Error).message);
+  }
+};
+apiRoutes.get('/backup', async (c) => c.json(await listBackups()));
 apiRoutes.get('/backups', async (c) => c.json(await listBackups()));
-apiRoutes.post('/backups', async (c) => {
-  try { return c.json({ ...(await createBackup()), ok: true }); }
-  catch (e) { c.status(500); return c.json({ error: (e as Error).message }); }
-});
-apiRoutes.post('/backups/:id/restore', async (c) => {
-  const result = await restoreBackup(c.req.param('id'));
-  if (!result.ok) { c.status(400); return c.json(result); }
-  return c.json(result);
-});
+apiRoutes.post('/backup', doBackup);
+apiRoutes.post('/backups', doBackup);
+apiRoutes.post('/backup/:id/restore', doRestore);
+apiRoutes.post('/backups/:id/restore', doRestore);
+/** Streams the backup file (owner session only; it contains all data, secrets stay encrypted). */
 apiRoutes.get('/backups/:id/download', async (c) => {
-  const [backup] = await db.select().from(schema.backups).where(eq(schema.backups.id, c.req.param('id')));
-  if (!backup) { c.status(404); return c.json({ error: 'not found' }); }
-  const { aws, bucket, endpoint } = await import('../storage/storage.js');
-  const url = `${endpoint}/${bucket}/${backup.s3Key}`;
-  const res = await aws.fetch(url);
-  if (!res.ok) { c.status(502); return c.json({ error: 'download failed' }); }
-  return c.json(await res.json());
+  if (c.get('authVia' as never) !== 'session') throw new HttpError(403, 'only available from the web UI');
+  const [backup] = await db.select().from(schema.backups).where(eq(schema.backups.id, idParam(c)));
+  if (!backup) throw new HttpError(404, 'not found');
+  const res = await getObjectStream(backup.s3Key);
+  if (!res.ok || !res.body) throw new HttpError(502, 'download failed');
+  return new Response(res.body, {
+    headers: { 'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename="${backup.s3Key.split('/').pop()}"` },
+  });
 });
+
+// ── status ───────────────────────────────────────────────────────────────────
+const COUNT_TABLES = ['conversations', 'projects', 'files', 'knowledge_chunks', 'memories', 'skills', 'schedules', 'secrets', 'agents', 'tasks'] as const;
+const status = async (c: Context) => {
+  let dbOk = true;
+  const counts: Record<string, number> = {};
+  try {
+    const [row] = rowsOf<Record<string, number>>(
+      await db.execute(sql.raw(`SELECT ${COUNT_TABLES.map((t) => `(SELECT count(*)::int FROM ${t}) AS ${t}`).join(', ')}`)),
+    );
+    for (const t of COUNT_TABLES) counts[t] = Number(row?.[t] ?? 0);
+  } catch {
+    dbOk = false;
+  }
+  const [pending] = dbOk ? rowsOf<{ n: number }>(await db.execute(sql`SELECT count(*)::int AS n FROM approvals WHERE status = 'pending'`)) : [{ n: 0 }];
+  return c.json({ ok: dbOk, db: dbOk ? 'ok' : 'error', counts, pendingApprovals: pending?.n ?? 0, ...VERSION_INFO() });
+};
+apiRoutes.get('/status', status);
+apiRoutes.get('/panel/status', status);
 
 // ── provider configuration (chat / embedding / rerank) ───────────────────────
+const providerItem = z
+  .object({
+    id: z.string().min(1).max(100),
+    kind: z.enum(['chat', 'embedding', 'rerank']).optional(),
+    provider: z.string().min(1).max(50),
+    name: z.string().max(100).default(''),
+    model: z.string().max(200).default(''),
+    baseUrl: z.string().url().max(2000).optional().or(z.literal('')),
+    modelsUrl: z.string().url().max(2000).optional().or(z.literal('')),
+    dim: z.number().int().positive().max(16000).optional(),
+    vaultSecret: z.string().max(200).optional(),
+    enabled: z.boolean().default(true),
+  })
+  .passthrough();
+
 apiRoutes.get('/providers/:kind', async (c) => {
-  const kind = c.req.param('kind') as 'chat' | 'embedding' | 'rerank';
-  if (!['chat', 'embedding', 'rerank'].includes(kind)) { c.status(400); return c.json({ error: 'invalid kind' }); }
+  const kind = c.req.param('kind');
+  if (!['chat', 'embedding', 'rerank'].includes(kind)) throw new HttpError(400, 'invalid kind');
   const { getProviders } = await import('../settings/providers.js');
-  return c.json(await getProviders(kind));
+  return c.json(await getProviders(kind as 'chat'));
 });
 apiRoutes.put('/providers/:kind', async (c) => {
-  const kind = c.req.param('kind') as 'chat' | 'embedding' | 'rerank';
-  if (!['chat', 'embedding', 'rerank'].includes(kind)) { c.status(400); return c.json({ error: 'invalid kind' }); }
-  const body = await jsonBody(c);
+  const kind = c.req.param('kind');
+  if (!['chat', 'embedding', 'rerank'].includes(kind)) throw new HttpError(400, 'invalid kind');
+  const b = await body(c, z.object({ list: z.array(providerItem).max(50) }));
+  const ids = new Set<string>();
+  for (const p of b.list) {
+    if (ids.has(p.id)) throw new HttpError(400, `duplicate provider id ${p.id}`);
+    ids.add(p.id);
+  }
   const { setProviders } = await import('../settings/providers.js');
-  if (!Array.isArray(body.list)) { c.status(400); return c.json({ error: 'list required' }); }
-  await setProviders(kind, body.list);
+  await setProviders(kind as 'chat', b.list.map((p) => ({ ...p, kind, baseUrl: p.baseUrl || undefined, modelsUrl: p.modelsUrl || undefined })) as any);
   return c.json({ ok: true });
 });
 apiRoutes.post('/providers/:kind/models', async (c) => {
-  const kind = c.req.param('kind') as 'chat' | 'embedding' | 'rerank';
-  if (!['chat', 'embedding', 'rerank'].includes(kind)) { c.status(400); return c.json({ error: 'invalid kind' }); }
-  const body = await jsonBody(c);
+  const kind = c.req.param('kind');
+  if (!['chat', 'embedding', 'rerank'].includes(kind)) throw new HttpError(400, 'invalid kind');
+  const b = await body(c, z.object({ provider: providerItem }));
   const { listModels } = await import('../settings/providers.js');
-  if (!body.provider || typeof body.provider !== 'object') { c.status(400); return c.json({ error: 'provider config required' }); }
-  const models = await listModels(kind, body.provider as any);
-  return c.json({ models });
+  return c.json({ models: await listModels(kind as 'chat', b.provider as any) });
 });
 
-// ── MCP server endpoint (Aegis as an MCP server) ─────────────────────────────
-// Exposes Aegis's tools over the MCP Streamable HTTP transport (protocol 2025-06-18).
-// Session id is passed via the Mcp-Session-Id header and echoed back; for streaming
-// responses an SSE body is returned.
+// ── MCP server endpoint (Aegis as an MCP server, Streamable HTTP) ────────────
 apiRoutes.post('/mcp-server', async (c) => {
   const { handleMcpRequest } = await import('../mcp/server.js');
-  const body = await jsonBody(c);
-  if (!body || typeof body !== 'object' || !('method' in body)) {
-    c.status(400);
-    return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
-  }
+  const { externalModeCap } = await import('../a2a/server.js');
+  const raw = await c.req.json().catch(() => null);
+  if (!raw || typeof raw !== 'object') return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
+  const mode = c.get('authVia' as never) === 'session' ? normalizeMode((await import('../settings/store.js').then((m) => m.getSetting('mcp_server_mode'))) ?? 'smart') : await externalModeCap();
   const sessionId = c.req.header('mcp-session-id') ?? crypto.randomUUID();
-  // For a streamable response we return JSON (streaming responses are a separate
-  // mode; we keep it simple and always return JSON). Set session header.
-  const mcpRes = await handleMcpRequest(body as any, { conversationId: null });
-  if (!mcpRes) {
-    // notification – no response
-    return new Response(null, { status: 202, headers: { 'Mcp-Session-Id': sessionId } });
+  const ctx = { mode, signal: c.req.raw.signal, projectId: c.req.query('projectId') && UUID_RE.test(c.req.query('projectId')!) ? c.req.query('projectId')! : null };
+  const batch = Array.isArray(raw) ? raw : [raw];
+  const responses = [];
+  for (const msg of batch) {
+    if (!msg || typeof msg !== 'object' || typeof (msg as any).method !== 'string') {
+      responses.push({ jsonrpc: '2.0', id: (msg as any)?.id ?? null, error: { code: -32600, message: 'Invalid Request' } });
+      continue;
+    }
+    const r = await handleMcpRequest(msg as any, ctx);
+    if (r) responses.push(r);
   }
   c.header('Mcp-Session-Id', sessionId);
-  return c.json(mcpRes);
+  if (!responses.length) return c.body(null, 202);
+  return c.json(Array.isArray(raw) ? responses : responses[0]);
 });
-apiRoutes.get('/mcp-server', async (c) => {
-  // MCP streamable HTTP GET is used to open an SSE stream (optional). We support
-  // SSE so clients using the streaming transport can connect.
-  c.header('Content-Type', 'text/event-stream');
-  c.header('Cache-Control', 'no-cache');
-  c.header('Connection', 'keep-alive');
-  const sessionId = c.req.header('mcp-session-id') ?? crypto.randomUUID();
-  c.header('Mcp-Session-Id', sessionId);
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    start(controller) {
-      controller.enqueue(encoder.encode(`event: endpoint\ndata: ${JSON.stringify({ uri: '/api/mcp-server' })}\n\n`));
-    },
-  });
-  return new Response(stream);
-});
+/** No server-initiated stream is offered (allowed by the Streamable HTTP spec). */
+apiRoutes.get('/mcp-server', (c) => c.body(null, 405, { Allow: 'POST' }));
+apiRoutes.delete('/mcp-server', (c) => c.body(null, 204));
 
 // ── Agent2Agent (A2A) endpoint ───────────────────────────────────────────────
 apiRoutes.post('/a2a', async (c) => {
-  const { a2aAgentList, a2aDispatchTask, a2aGetTask, a2aMessageSend } = await import('../a2a/server.js');
-  const body = await jsonBody(c);
-  const method = String(body.method ?? '');
-  const params = (body.params ?? {}) as Record<string, unknown>;
-  const res: any = { jsonrpc: '2.0', id: body.id ?? null };
+  const { handleA2A, externalModeCap } = await import('../a2a/server.js');
+  const raw = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!raw || typeof raw !== 'object') return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
+  const modeCap = c.get('authVia' as never) === 'session' ? undefined : await externalModeCap();
   try {
-    switch (method) {
-      case 'agent/list': {
-        const agents = await a2aAgentList();
-        res.result = { agents };
-        break;
-      }
-      case 'task/dispatch': {
-        const r = await a2aDispatchTask({ agentId: params.agentId as string | undefined, content: String(params.content ?? ''), projectId: params.projectId as string | undefined ?? null });
-        if (!r.ok) { res.error = { code: -32000, message: r.error }; break; }
-        res.result = r.data;
-        break;
-      }
-      case 'task/get': {
-        const r = await a2aGetTask(String(params.taskId ?? ''));
-        if (!r.ok) { res.error = { code: -32000, message: r.error }; break; }
-        res.result = r.data;
-        break;
-      }
-      case 'message/send': {
-        const r = await a2aMessageSend({ agentId: params.agentId as string | undefined, content: String(params.content ?? ''), projectId: params.projectId as string | undefined ?? null });
-        if (!r.ok) { res.error = { code: -32000, message: r.error }; break; }
-        res.result = r.data;
-        break;
-      }
-      case 'agent/hello':
-        res.result = { name: 'aegis', version: '1.0.0' };
-        break;
-      default:
-        res.error = { code: -32601, message: `Method not found: ${method}` };
-    }
+    return c.json(await handleA2A(raw as any, { modeCap, signal: c.req.raw.signal }));
   } catch (e) {
-    res.error = { code: -32603, message: (e as Error).message };
+    return c.json({ jsonrpc: '2.0', id: raw.id ?? null, error: { code: -32603, message: (e as Error).message } });
   }
-  return c.json(res);
 });
-
-export { startScheduler };
+apiRoutes.get('/a2a/agent-card', async (c) => {
+  const { a2aAgentList } = await import('../a2a/server.js');
+  const url = new URL(c.req.url);
+  return c.json({
+    name: 'Aegis AI',
+    description: 'Self-hosted agent workspace',
+    url: `${url.origin}/api/a2a`,
+    version: VERSION_INFO().version,
+    capabilities: { streaming: false },
+    authentication: { schemes: ['bearer'] },
+    skills: (await a2aAgentList()).map((a) => ({ id: a.id, name: a.name, description: a.description })),
+  });
+});

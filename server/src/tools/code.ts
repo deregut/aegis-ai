@@ -1,4 +1,3 @@
-import { getQuickJS } from 'quickjs-emscripten';
 import { registerTool } from './registry.js';
 import { logger } from '../lib/logger.js';
 
@@ -29,13 +28,20 @@ registerTool({
     if (language !== 'javascript') {
       return { ok: false, content: `Server-side code_run supports only javascript. language=${language}. Python runs in-browser via Pyodide.`, isError: true };
     }
+    let runtime: any;
+    let ctx: any;
     try {
+      // Loaded lazily: the WASM build is large and some runtimes (Cloudflare
+      // Workers) forbid compiling WASM at runtime — the tool then reports that
+      // instead of breaking the whole worker at startup.
+      const { getQuickJS } = await import('quickjs-emscripten');
       const QuickJS = await getQuickJS();
-      const runtime = QuickJS.newRuntime();
+      runtime = QuickJS.newRuntime();
       runtime.setMemoryLimit(MEMORY_LIMIT);
+      runtime.setMaxStackSize(1024 * 1024);
       const startTs = Date.now();
       runtime.setInterruptHandler(() => Date.now() - startTs > TIME_LIMIT_MS);
-      const ctx = runtime.newContext();
+      ctx = runtime.newContext();
 
       // Console + result capture lives entirely inside the sandbox so we only
       // hold one external LiftedValue handle (__result / __logs) that we dispose
@@ -69,8 +75,6 @@ registerTool({
         }
         if (!msg) msg = ctx.dump(errHandle);
         errHandle.dispose();
-        ctx.dispose();
-        runtime.dispose();
         return { ok: false, content: `QuickJS error: ${msg}`, isError: true };
       }
       result.value.dispose();
@@ -83,17 +87,18 @@ registerTool({
       const logsDumped = ctx.dump(logsHandle);
       logsHandle.dispose();
 
-      ctx.dispose();
-      runtime.dispose();
-
       const output = Array.isArray(logsDumped) ? logsDumped.join('\n') : '';
-      const resultText = typeof dumped === 'object' && dumped !== null && '__error' in dumped
+      const resultText: string = typeof dumped === 'object' && dumped !== null && '__error' in dumped
         ? `Error: ${dumped.__error}`
         : `Result: ${typeof dumped === 'string' ? dumped : JSON.stringify(dumped)}`;
       return { ok: true, content: output ? `${output}\n${resultText}` : resultText, data: { result: dumped } };
     } catch (e) {
-      logger.warn({ e }, 'code_run failed');
+      logger.warn({ err: e }, 'code_run failed');
       return { ok: false, content: `code_run error: ${(e as Error).message}`, isError: true };
+    } finally {
+      // Context before runtime; both exactly once.
+      try { if (ctx?.alive) ctx.dispose(); } catch { /* ignore */ }
+      try { if (runtime?.alive) runtime.dispose(); } catch { /* ignore */ }
     }
   },
 });

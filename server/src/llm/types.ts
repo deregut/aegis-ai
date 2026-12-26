@@ -12,11 +12,16 @@ export interface LlmMessage {
   name?: string;
   reasoning?: string;
   toolCallId?: string;
-  toolCalls?: {
-    id: string;
-    name: string;
-    arguments: string;
-  }[];
+  toolCalls?: LlmToolCall[];
+}
+
+export interface LlmToolCall {
+  id: string;
+  name: string;
+  /** JSON-encoded arguments. */
+  arguments: string;
+  /** Provider-specific opaque signature that must be echoed back (Gemini thoughtSignature). */
+  signature?: string;
 }
 
 export interface LlmOptions {
@@ -35,9 +40,10 @@ export interface LlmOptions {
 export type LlmEvent =
   | { type: 'delta'; text: string }
   | { type: 'reasoning'; text: string }
-  | { type: 'tool_call'; id: string; name: string; arguments: string }
+  | { type: 'tool_call'; id: string; name: string; arguments: string; signature?: string }
   | { type: 'tool_result'; id: string; name: string; content: string; isError?: boolean }
   | { type: 'usage'; promptTokens: number; completionTokens: number }
+  | { type: 'stop'; reason: string }
   | { type: 'done' }
   | { type: 'error'; message: string };
 

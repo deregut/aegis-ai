@@ -27,9 +27,24 @@ let masterKeyPromise: Promise<CryptoKeyHandle> | null = null;
 
 export function getMasterKey(): Promise<CryptoKeyHandle> {
   if (!masterKeyPromise) {
-    masterKeyPromise = deriveAesKey(env.ENCRYPTION_KEY);
+    masterKeyPromise = deriveAesKey(env.ENCRYPTION_KEY).catch((err) => {
+      masterKeyPromise = null; // don't cache a failure forever
+      throw err;
+    });
   }
   return masterKeyPromise;
+}
+
+/** SHA-256 of a string, hex-encoded (used to store API tokens). */
+export async function sha256Hex(input: string): Promise<string> {
+  const digest = await c.subtle.digest('SHA-256', utf8encode(input));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** URL-safe random token with the given number of random bytes. */
+export function randomToken(bytes = 32): string {
+  const buf = c.getRandomValues(new Uint8Array(bytes));
+  return b64encode(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 export interface CipherBundle {

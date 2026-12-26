@@ -1,7 +1,7 @@
 import { db } from '../db/client.js';
 import { settings } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
-import { resolveSecretForHost } from '../vault/vault.js';
+import { resolveSecretRef } from '../vault/vault.js';
 
 export type ProviderKind = 'chat' | 'embedding' | 'rerank';
 
@@ -70,55 +70,101 @@ export async function getEnabledProviders(kind: ProviderKind): Promise<ProviderC
 
 // ── resolution helpers used by the engine ──────────────────────────────────
 
-export async function getChatProvider(model?: string, hintProvider?: string): Promise<{ cfg?: ChatProvider; adapterId: string }> {
+const DEFAULT_ENDPOINTS: Record<string, string> = {
+  openai: 'https://api.openai.com/v1/chat/completions',
+  anthropic: 'https://api.anthropic.com/v1/messages',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
+};
+
+function adapterIdFor(cfg: ChatProvider): 'openai' | 'anthropic' | 'gemini' {
+  if (cfg.provider === 'anthropic') return 'anthropic';
+  if (cfg.provider === 'gemini') return 'gemini';
+  return 'openai';
+}
+
+function familyOf(model: string): ChatProvider['provider'] | null {
+  const m = model.toLowerCase();
+  if (m.startsWith('claude')) return 'anthropic';
+  if (m.startsWith('gemini')) return 'gemini';
+  if (/^(gpt|o\d|chatgpt|text-)/.test(m)) return 'openai';
+  return null;
+}
+
+/**
+ * Pick the provider config for a requested model (or provider id/name):
+ *   1. exact provider id / name match
+ *   2. a provider whose configured model equals the requested model
+ *   3. a provider of the model's family (claude → anthropic, gemini → gemini, gpt/o* → openai),
+ *      else an OpenAI-compatible relay, else the family's native adapter
+ *   4. unknown model family: a relay if configured, else the first enabled provider
+ * Providers with an empty model never match by model.
+ */
+export async function getChatProvider(model?: string, hintProvider?: string): Promise<{ cfg?: ChatProvider; adapterId: 'openai' | 'anthropic' | 'gemini' }> {
   const list = (await getEnabledProviders('chat')) as ChatProvider[];
   if (hintProvider) {
-    const hit = list.find((p) => p.id === hintProvider || p.provider === hintProvider);
+    const hit = list.find((p) => p.id === hintProvider || p.name === hintProvider);
     if (hit) return { cfg: hit, adapterId: adapterIdFor(hit) };
   }
   if (model) {
     const m = model.toLowerCase();
-    // exact provider id or name match (multi custom providers)
-    const exact = list.find((p) => p.id.toLowerCase() === m || p.name.toLowerCase() === m || p.model.toLowerCase() === m);
+    const exact = list.find((p) => p.id.toLowerCase() === m || p.name.toLowerCase() === m || (p.model && p.model.toLowerCase() === m));
     if (exact) return { cfg: exact, adapterId: adapterIdFor(exact) };
-    // model-prefix matching across all configured providers
-    const matchingModel = list.find((p) => m.includes(p.model.toLowerCase()));
-    if (matchingModel) return { cfg: matchingModel, adapterId: adapterIdFor(matchingModel) };
-    if (m.startsWith('claude')) {
-      const hit = list.find((p) => p.provider === 'anthropic');
-      if (hit) return { cfg: hit, adapterId: 'anthropic' };
-    }
-    if (m.startsWith('gemini')) {
-      const hit = list.find((p) => p.provider === 'gemini');
-      if (hit) return { cfg: hit, adapterId: 'gemini' };
-    }
-    if (m.startsWith('gpt') || m.startsWith('o1') || m.startsWith('o4')) {
-      const hit = list.find((p) => p.provider === 'openai');
-      if (hit) return { cfg: hit, adapterId: 'openai' };
+    const fam = familyOf(model);
+    if (fam) {
+      const hit = list.find((p) => p.provider === fam);
+      if (hit) return { cfg: hit, adapterId: adapterIdFor(hit) };
+      // No provider of that family: an OpenAI-compatible relay can usually serve it.
+      const relay = list.find((p) => p.provider === 'custom');
+      if (relay) return { cfg: relay, adapterId: 'openai' };
+      // Otherwise the family's native adapter with a domain-bound vault key.
+      return { adapterId: fam as 'openai' | 'anthropic' | 'gemini' };
     }
   }
-  const openai = list.find((p) => p.provider === 'openai');
-  if (openai) return { cfg: openai, adapterId: 'openai' };
-  // first enabled provider (could be any custom/compatible)
-  if (list[0]) return { cfg: list[0], adapterId: adapterIdFor(list[0]) };
+  const fallback = (model ? list.find((p) => p.provider === 'custom') : undefined) ?? list[0];
+  if (fallback) return { cfg: fallback, adapterId: adapterIdFor(fallback) };
   return { adapterId: 'openai' };
 }
 
-function adapterIdFor(cfg: ChatProvider): string {
-  if (cfg.provider === 'custom' || cfg.provider === 'openai') return 'openai';
-  return cfg.provider;
+/** The endpoint a provider config calls (used to bind its key to that host). */
+export function providerEndpoint(cfg: Pick<ChatProvider, 'provider' | 'baseUrl'>): string {
+  return cfg.baseUrl || DEFAULT_ENDPOINTS[cfg.provider] || DEFAULT_ENDPOINTS.openai;
 }
 
-export async function resolveProviderApiKey(vaultSecret?: string, fallbackKind = 'openai'): Promise<string | undefined> {
-  if (vaultSecret) {
-    try {
-      const key = await resolveSecretForHost(vaultSecret, '*');
-      if (key) return key;
-    } catch {
-      /* ignore */
-    }
+/** Key for an owner-configured provider: by secret id/name, domain-checked against `endpoint`. */
+export async function resolveProviderApiKey(vaultSecret: string | undefined, endpoint: string): Promise<string | undefined> {
+  if (!vaultSecret) return undefined;
+  let host = '';
+  try {
+    host = new URL(endpoint).hostname;
+  } catch {
+    return undefined;
   }
-  return undefined;
+  return (await resolveSecretRef(vaultSecret, host)) ?? undefined;
+}
+
+export interface ChatRuntime {
+  adapterId: 'openai' | 'anthropic' | 'gemini';
+  model: string;
+  apiKey?: string;
+  baseUrl?: string;
+  providerKind?: string;
+}
+
+/**
+ * Everything needed to call a chat model. An explicitly requested model always
+ * wins; the provider's configured model is only the default.
+ */
+export async function resolveChatRuntime(requestedModel?: string | null, fallbackModel = 'gpt-5.1'): Promise<ChatRuntime> {
+  const { cfg, adapterId } = await getChatProvider(requestedModel ?? undefined);
+  const model = requestedModel || cfg?.model || fallbackModel;
+  if (!cfg) return { adapterId, model };
+  return {
+    adapterId,
+    model,
+    apiKey: await resolveProviderApiKey(cfg.vaultSecret, providerEndpoint(cfg)),
+    baseUrl: cfg.baseUrl || undefined,
+    providerKind: cfg.provider === 'custom' ? 'openai-compatible' : cfg.provider,
+  };
 }
 
 export interface ModelInfo {
@@ -152,14 +198,14 @@ function endpointRoot(baseUrl: string | undefined, fallback: string): string {
 export async function listModels(kind: ProviderKind, providerConfig: ProviderConfig): Promise<ModelInfo[]> {
   if (kind !== 'chat') return [];
   const cfg = providerConfig as ChatProvider;
-  const key = await resolveProviderApiKey(cfg.vaultSecret, cfg.provider);
+  const key = await resolveProviderApiKey(cfg.vaultSecret, cfg.modelsUrl || providerEndpoint(cfg));
 
   try {
     if (cfg.provider === 'anthropic') {
       const root = cfg.modelsUrl ? (cfg.modelsUrl.replace(/\/$/, '').replace(/\/models$/, '')) : endpointRoot(cfg.baseUrl, 'https://api.anthropic.com/v1/messages');
       const url = `${root}/models`;
       const res = await fetch(url, {
-        headers: { 'content-type': 'application/json', 'x-api-key': key ?? '' },
+        headers: { 'content-type': 'application/json', 'x-api-key': key ?? '', 'anthropic-version': '2023-06-01' },
       });
       if (!res.ok) return [];
       const data: any = await res.json();
@@ -173,8 +219,8 @@ export async function listModels(kind: ProviderKind, providerConfig: ProviderCon
 
     if (cfg.provider === 'gemini') {
       const base = 'https://generativelanguage.googleapis.com';
-      const url = `${base}/v1beta/models?key=${encodeURIComponent(key ?? '')}`;
-      const res = await fetch(url, { headers: { 'content-type': 'application/json' } });
+      const url = `${base}/v1beta/models?pageSize=1000`;
+      const res = await fetch(url, { headers: { 'content-type': 'application/json', 'x-goog-api-key': key ?? '' } });
       if (!res.ok) return [];
       const data: any = await res.json();
       const arr = Array.isArray(data?.models) ? data.models : [];

@@ -27,7 +27,7 @@ function makeExecutor() {
 describe('createEdgeClient', () => {
   it('sql tagged template substitutes $n placeholders and returns rows', async () => {
     const { fn, calls } = makeExecutor();
-    const { sql } = createEdgeClient(fn, 'postgres://user@host/db');
+    const { sql } = createEdgeClient(fn);
 
     const rows = await sql`select * from t where id = ${'abc'} and n = ${7}`;
 
@@ -41,7 +41,7 @@ describe('createEdgeClient', () => {
 
   it('sql string form calls query(text, params) and returns rows', async () => {
     const { fn, calls } = makeExecutor();
-    const { sql } = createEdgeClient(fn, 'postgres://user@host/db');
+    const { sql } = createEdgeClient(fn);
 
     const rows = await sql('select * from t where id = $1', ['abc']);
 
@@ -53,7 +53,7 @@ describe('createEdgeClient', () => {
 
   it('pool.query returns { rows }', async () => {
     const { fn } = makeExecutor();
-    const { pool } = createEdgeClient(fn, 'postgres://user@host/db');
+    const { pool } = createEdgeClient(fn);
 
     const r = await pool.query('delete from t where id = $1', ['abc']);
     expect(r.rows).toEqual([{ x: 42 }]);
@@ -61,13 +61,13 @@ describe('createEdgeClient', () => {
 
   it('ping resolves true when select 1 succeeds', async () => {
     const { fn } = makeExecutor();
-    const { ping } = createEdgeClient(fn, 'postgres://user@host/db');
+    const { ping } = createEdgeClient(fn);
     await expect(ping()).resolves.toBe(true);
   });
 
   it('ping resolves false when the query throws', async () => {
     const failing = ((() => Promise.reject(new Error('boom'))) as any);
-    const { ping } = createEdgeClient(failing, 'postgres://user@host/db');
+    const { ping } = createEdgeClient(failing);
     await expect(ping()).resolves.toBe(false);
   });
 });

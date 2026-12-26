@@ -26,7 +26,7 @@ function makeDeps(overrides: Partial<TickDeps> = {}): TickDeps {
     ],
     claimRun: async () => ({ leaseToken: 'tok-1', claimed: true }),
     updateNext: async () => {},
-    markFailed: async () => {},
+    finishRun: async () => {},
     reconcileStale: async () => {},
     ...overrides,
   };
@@ -56,5 +56,38 @@ describe('tickSchedules', () => {
     let called = false;
     await tickSchedules(async () => { called = true; }, deps);
     expect(called).toBe(false);
+  });
+
+  it('advances nextRunAt BEFORE running, and records done', async () => {
+    const order: string[] = [];
+    const deps = makeDeps({
+      updateNext: async () => { order.push('advance'); },
+      finishRun: async (_l, status) => { order.push(status); },
+    });
+    await tickSchedules(async () => { order.push('run'); }, deps);
+    expect(order).toEqual(['advance', 'run', 'done']);
+  });
+
+  it('records failed when the run throws (and still advanced)', async () => {
+    const order: string[] = [];
+    const deps = makeDeps({
+      updateNext: async () => { order.push('advance'); },
+      finishRun: async (_l, status) => { order.push(status); },
+    });
+    const r = await tickSchedules(async () => { throw new Error('boom'); }, deps);
+    expect(order).toEqual(['advance', 'failed']);
+    expect(r.failed).toBe(1);
+  });
+
+  it('disables a once schedule after it ran (next = null), so it never repeats', async () => {
+    let next: Date | null | undefined;
+    const deps = makeDeps({
+      listDue: async () => [
+        { id: 'o1', name: 'once', kind: 'once', enabled: true, nextRunAt: dueAt, tz: 'UTC', minute: 0, hour: null, atTime: dueAt, intervalMinutes: null, weekday: null, cronExpr: null, payload: {}, createdAt: new Date() },
+      ],
+      updateNext: async (_id, n) => { next = n; },
+    });
+    await tickSchedules(async () => {}, deps);
+    expect(next).toBeNull();
   });
 });

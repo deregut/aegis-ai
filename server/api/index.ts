@@ -1,14 +1,10 @@
-// Vercel serverless function entrypoint.
+// Vercel serverless function entrypoint (Node runtime).
 //
-// Vercel runs Node, so the same `pg` DB client and `createApp()` path work
-// unchanged. Static SPA hosting is delegated to Vercel (files from the web/
-// build are served by Vercel's static hosting) — the Hono API app here is
-// API-only.
+// Vercel's static hosting serves web/dist; vercel.json rewrites /api/* here.
+// process.env is read lazily by env.ts, so no setup is needed before import.
 import { handle } from '@hono/vercel';
 import { createApp } from '../src/app.js';
-import { setEnv } from '../src/env.js';
 
-// Vercel functions run in Node: inject process.env into the validated env model.
-setEnv(process.env as Record<string, unknown>);
+export const config = { runtime: 'nodejs', maxDuration: 300 };
 
 export default handle(createApp());

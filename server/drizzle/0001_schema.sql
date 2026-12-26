@@ -1,5 +1,13 @@
--- Aegis AI initial schema.
--- Requires Neon Postgres with pgvector enabled on the database.
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Aegis AI — complete database schema (single migration).
+--
+-- This one file creates a fresh database AND upgrades a database created by the
+-- old 0001_init.sql + 0002_schema_consolidation.sql. Every statement is
+-- idempotent, so re-running it is safe. Requires pgvector >= 0.7 (Neon ships it).
+-- ─────────────────────────────────────────────────────────────────────────────
+
+CREATE EXTENSION IF NOT EXISTS vector;
+
 CREATE EXTENSION IF NOT EXISTS vector;
 
 -- owners
@@ -36,7 +44,7 @@ CREATE TABLE IF NOT EXISTS projects (
   name text NOT NULL,
   instructions text NOT NULL DEFAULT '',
   default_model text,
-  permission_mode text NOT NULL DEFAULT 'ask',
+  permission_mode text NOT NULL DEFAULT 'smart',
   archived boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
@@ -115,14 +123,13 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
   chunk_index integer NOT NULL DEFAULT 0,
   content text NOT NULL,
   search_text text NOT NULL DEFAULT '',
-  embedding vector(1536),
+  embedding vector,
   tokens integer NOT NULL DEFAULT 0,
   meta jsonb,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_kb ON knowledge_chunks(kb_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_search ON knowledge_chunks USING gin (to_tsvector('simple', search_text));
-CREATE INDEX IF NOT EXISTS idx_chunks_hnsw_1536 ON knowledge_chunks USING hnsw (embedding vector_cosine_ops) WHERE embedding IS NOT NULL AND vector_dims(embedding) = 1536;
 
 -- memory
 CREATE TABLE IF NOT EXISTS memories (
@@ -131,14 +138,13 @@ CREATE TABLE IF NOT EXISTS memories (
   project_id uuid REFERENCES projects(id) ON DELETE CASCADE,
   conversation_id uuid REFERENCES conversations(id) ON DELETE CASCADE,
   content text NOT NULL,
-  embedding vector(1536),
+  embedding vector,
   last_recalled_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope);
 CREATE INDEX IF NOT EXISTS idx_memories_src ON memories(project_id, conversation_id);
-CREATE INDEX IF NOT EXISTS idx_memories_hnsw_1536 ON memories USING hnsw (embedding vector_cosine_ops) WHERE embedding IS NOT NULL AND vector_dims(embedding) = 1536;
 
 -- skills
 CREATE TABLE IF NOT EXISTS skills (
@@ -170,7 +176,7 @@ CREATE TABLE IF NOT EXISTS agents (
   name text NOT NULL,
   instructions text NOT NULL DEFAULT '',
   model text,
-  permission_mode text NOT NULL DEFAULT 'ask',
+  permission_mode text NOT NULL DEFAULT 'smart',
   enabled boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -293,3 +299,84 @@ CREATE TABLE IF NOT EXISTS backups (
   status text NOT NULL DEFAULT 'created',
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- folders (project directory tree)
+CREATE TABLE IF NOT EXISTS folders (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid REFERENCES projects(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  parent_id uuid,
+  path text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_folders_project ON folders(project_id);
+
+-- login throttling
+CREATE TABLE IF NOT EXISTS auth_attempts (
+  key text PRIMARY KEY,
+  failures integer NOT NULL DEFAULT 0,
+  window_start timestamptz NOT NULL DEFAULT now(),
+  locked_until timestamptz
+);
+
+-- API tokens (Bearer auth for MCP / A2A / automation clients)
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  prefix text NOT NULL,
+  last_used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ── upgrades for databases created by the old two-file migration ────────────
+
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS compressed_before integer NOT NULL DEFAULT 0;
+ALTER TABLE owners ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_name text;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS project_id uuid;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS conversation_id uuid;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'tool';
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS answer text;
+
+-- permission modes: only readonly | smart | root are valid ('ask' was a dead value)
+ALTER TABLE projects ALTER COLUMN permission_mode SET DEFAULT 'smart';
+ALTER TABLE agents ALTER COLUMN permission_mode SET DEFAULT 'smart';
+UPDATE projects SET permission_mode = 'smart' WHERE permission_mode NOT IN ('readonly', 'smart', 'root');
+UPDATE agents SET permission_mode = 'smart' WHERE permission_mode NOT IN ('readonly', 'smart', 'root');
+
+-- single owner: keep the oldest row, then enforce it
+DELETE FROM owners WHERE id NOT IN (SELECT id FROM owners ORDER BY created_at ASC LIMIT 1);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_owners_singleton ON owners ((true));
+
+-- secret names are lookup keys: make them unique (rename older duplicates)
+UPDATE secrets s SET name = s.name || '-' || left(s.id::text, 8)
+  WHERE EXISTS (SELECT 1 FROM secrets o WHERE o.name = s.name AND (o.created_at, o.id) > (s.created_at, s.id));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_secrets_name ON secrets(name);
+
+-- one cap per scope
+DELETE FROM spend_caps s WHERE EXISTS (SELECT 1 FROM spend_caps o WHERE o.scope = s.scope AND (o.created_at, o.id) > (s.created_at, s.id));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_spend_caps_scope ON spend_caps(scope);
+
+-- embeddings: untyped vector column + one partial index per dimension
+DROP INDEX IF EXISTS idx_chunks_hnsw_1536;
+DROP INDEX IF EXISTS idx_memories_hnsw_1536;
+ALTER TABLE knowledge_chunks ALTER COLUMN embedding TYPE vector;
+ALTER TABLE memories ALTER COLUMN embedding TYPE vector;
+CREATE INDEX IF NOT EXISTS idx_chunks_emb_384  ON knowledge_chunks USING hnsw ((embedding::vector(384))  vector_cosine_ops) WHERE vector_dims(embedding) = 384;
+CREATE INDEX IF NOT EXISTS idx_chunks_emb_768  ON knowledge_chunks USING hnsw ((embedding::vector(768))  vector_cosine_ops) WHERE vector_dims(embedding) = 768;
+CREATE INDEX IF NOT EXISTS idx_chunks_emb_1024 ON knowledge_chunks USING hnsw ((embedding::vector(1024)) vector_cosine_ops) WHERE vector_dims(embedding) = 1024;
+CREATE INDEX IF NOT EXISTS idx_chunks_emb_1536 ON knowledge_chunks USING hnsw ((embedding::vector(1536)) vector_cosine_ops) WHERE vector_dims(embedding) = 1536;
+CREATE INDEX IF NOT EXISTS idx_chunks_emb_3072 ON knowledge_chunks USING hnsw ((embedding::halfvec(3072)) halfvec_cosine_ops) WHERE vector_dims(embedding) = 3072;
+CREATE INDEX IF NOT EXISTS idx_memories_emb_384  ON memories USING hnsw ((embedding::vector(384))  vector_cosine_ops) WHERE vector_dims(embedding) = 384;
+CREATE INDEX IF NOT EXISTS idx_memories_emb_768  ON memories USING hnsw ((embedding::vector(768))  vector_cosine_ops) WHERE vector_dims(embedding) = 768;
+CREATE INDEX IF NOT EXISTS idx_memories_emb_1024 ON memories USING hnsw ((embedding::vector(1024)) vector_cosine_ops) WHERE vector_dims(embedding) = 1024;
+CREATE INDEX IF NOT EXISTS idx_memories_emb_1536 ON memories USING hnsw ((embedding::vector(1536)) vector_cosine_ops) WHERE vector_dims(embedding) = 1536;
+CREATE INDEX IF NOT EXISTS idx_memories_emb_3072 ON memories USING hnsw ((embedding::halfvec(3072)) halfvec_cosine_ops) WHERE vector_dims(embedding) = 3072;
+
+-- helpful indexes
+CREATE INDEX IF NOT EXISTS idx_messages_conv_order ON messages(conversation_id, order_num);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_files_path ON files(project_id, path);
+CREATE INDEX IF NOT EXISTS idx_folders_path ON folders(project_id, path);
+CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(status, lease_expires_at);

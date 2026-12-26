@@ -1,5 +1,10 @@
-import type { LlmAdapter, LlmMessage, LlmOptions, LlmEvent } from './types.js';
+import type { LlmAdapter, LlmMessage, LlmToolCall } from './types.js';
 import { resolveSecretForHost } from '../vault/vault.js';
+import { readSse, hostOf } from './sse.js';
+
+export { readSse };
+
+const OFFICIAL = 'https://api.openai.com/v1/chat/completions';
 
 function toOpenAi(messages: LlmMessage[]) {
   return messages.map((m) => {
@@ -7,81 +12,78 @@ function toOpenAi(messages: LlmMessage[]) {
       return {
         role: 'assistant',
         content: m.content || null,
-        tool_calls: m.toolCalls.map((tc) => ({
-          id: tc.id,
-          type: 'function',
-          function: { name: tc.name, arguments: tc.arguments },
-        })),
+        tool_calls: m.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } })),
       };
     }
-    if (m.role === 'tool') {
-      return { role: 'tool', tool_call_id: m.toolCallId, content: m.content };
-    }
+    if (m.role === 'tool') return { role: 'tool', tool_call_id: m.toolCallId, content: m.content };
     return { role: m.role, content: m.content };
   });
+}
+
+/** Accept either a full endpoint (…/chat/completions) or an API root (…/v1). */
+export function chatCompletionsUrl(baseUrl?: string): string {
+  if (!baseUrl) return OFFICIAL;
+  const b = baseUrl.replace(/\/+$/, '');
+  return b.endsWith('/chat/completions') ? b : `${b}/chat/completions`;
 }
 
 export const openaiAdapter: LlmAdapter = {
   id: 'openai',
   displayName: 'OpenAI',
-  defaultModels: ['gpt-5.1', 'gpt-5', 'gpt-4o', 'gpt-4o-mini'],
-
+  defaultModels: ['gpt-5.1', 'gpt-5', 'gpt-5-mini', 'gpt-4.1'],
   async *stream(messages, opts) {
-    let key: string | undefined = opts.apiKey;
-    let base: string | undefined = opts.baseUrl;
-    if (!base) {
-      base = opts.provider === 'openai-responses'
-        ? 'https://api.openai.com/v1/responses'
-        : 'https://api.openai.com/v1/chat/completions';
-    }
-    if (!key) {
-      key = (await resolveSecretForHost('openai', 'api.openai.com')) ?? undefined;
-    }
-    // Only require a key when calling the official OpenAI endpoint; self-hosted /
-    // OpenAI-compatible endpoints may not need one.
-    if (!key && base.includes('api.openai.com')) {
+    const url = chatCompletionsUrl(opts.baseUrl);
+    const official = hostOf(url) === 'api.openai.com';
+    const compatible = !official || opts.provider === 'openai-compatible' || opts.provider === 'custom';
+    // Fallback key lookup is domain-bound: a key bound to api.openai.com is
+    // never sent to a custom base URL.
+    const key = opts.apiKey ?? (await resolveSecretForHost('openai', hostOf(url))) ?? undefined;
+    if (!key && official) {
       yield { type: 'error', message: 'No OpenAI API key configured or bound to api.openai.com.' };
       return;
     }
 
-    const compatible = opts.provider === 'openai-compatible' || opts.provider === 'custom';
     const body: Record<string, unknown> = {
       model: opts.model,
       stream: true,
+      messages: [...(opts.system ? [{ role: 'system', content: opts.system }] : []), ...toOpenAi(messages)],
     };
-    if (!compatible) {
-      body.stream_options = { include_usage: true };
-    }
-    if (!compatible) {
-      if (opts.system) body.instructions = opts.system;
-    } else {
-      if (opts.system) body.messages = [{ role: 'system', content: opts.system }, ...toOpenAi(messages)];
-    }
-    if (!body.messages) body.messages = toOpenAi(messages);
+    if (!compatible) body.stream_options = { include_usage: true };
     if (opts.tools?.length) {
-      body.tools = opts.tools.map((t) => ({
-        type: 'function',
-        function: { name: t.name, description: t.description, parameters: t.parameters },
-      }));
+      body.tools = opts.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
+      if (opts.toolChoice) body.tool_choice = opts.toolChoice;
     }
     if (opts.temperature !== undefined) body.temperature = opts.temperature;
-    if (opts.maxTokens) body.max_tokens = opts.maxTokens;
-    if (opts.maxTokens && !compatible) body.max_completion_tokens = opts.maxTokens;
+    if (opts.maxTokens) {
+      // Official API: max_tokens is rejected by reasoning models; compatible servers mostly only know max_tokens.
+      if (compatible) body.max_tokens = opts.maxTokens;
+      else body.max_completion_tokens = opts.maxTokens;
+    }
 
-    const res = await fetch(base, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-      body: JSON.stringify(body),
-      signal: opts.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+        body: JSON.stringify(body),
+        signal: opts.signal,
+      });
+    } catch (e) {
+      yield { type: 'error', message: `OpenAI request failed: ${(e as Error).message}` };
+      return;
+    }
     if (!res.ok || !res.body) {
       const text = await res.text().catch(() => '');
       yield { type: 'error', message: `OpenAI HTTP ${res.status}: ${text.slice(0, 400)}` };
       return;
     }
 
+    // Streamed tool calls carry `id`/`name` only in their first chunk; later
+    // chunks are keyed by `index`. Accumulate by index and emit complete calls.
+    const calls = new Map<number, LlmToolCall>();
     let pendingReasoning = '';
-    for await (const chunk of readSse(res.body)) {
+    let finish = '';
+    for await (const chunk of readSse(res.body, opts.signal)) {
       if (chunk === '[DONE]') break;
       let json: any;
       try {
@@ -89,11 +91,15 @@ export const openaiAdapter: LlmAdapter = {
       } catch {
         continue;
       }
+      if (json?.error) {
+        yield { type: 'error', message: `OpenAI stream error: ${json.error.message ?? JSON.stringify(json.error).slice(0, 300)}` };
+        return;
+      }
       const choice = json?.choices?.[0];
-      if (choice?.delta) {
-        const d = choice.delta;
-        if (d.reasoning_content || d.reasoning) {
-          const r = d.reasoning_content ?? d.reasoning;
+      const d = choice?.delta;
+      if (d) {
+        const r = d.reasoning_content ?? d.reasoning;
+        if (typeof r === 'string' && r) {
           pendingReasoning += r;
           if (pendingReasoning.length >= 64) {
             yield { type: 'reasoning', text: pendingReasoning };
@@ -101,47 +107,27 @@ export const openaiAdapter: LlmAdapter = {
           }
         }
         if (d.content) yield { type: 'delta', text: d.content };
-        if (d.tool_calls) {
+        if (Array.isArray(d.tool_calls)) {
           for (const tc of d.tool_calls) {
-            yield {
-              type: 'tool_call',
-              id: tc.id,
-              name: tc.function?.name ?? '',
-              arguments: tc.function?.arguments ?? '',
-            };
+            const idx = typeof tc.index === 'number' ? tc.index : calls.size;
+            const cur = calls.get(idx) ?? { id: '', name: '', arguments: '' };
+            if (tc.id) cur.id = tc.id;
+            if (tc.function?.name) cur.name += tc.function.name;
+            if (tc.function?.arguments) cur.arguments += tc.function.arguments;
+            calls.set(idx, cur);
           }
         }
       }
+      if (choice?.finish_reason) finish = choice.finish_reason;
       if (json?.usage) {
         yield { type: 'usage', promptTokens: json.usage.prompt_tokens ?? 0, completionTokens: json.usage.completion_tokens ?? 0 };
       }
     }
     if (pendingReasoning) yield { type: 'reasoning', text: pendingReasoning };
+    for (const [idx, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
+      yield { type: 'tool_call', id: c.id || `call_${idx}_${crypto.randomUUID().slice(0, 8)}`, name: c.name, arguments: c.arguments || '{}' };
+    }
+    if (finish && finish !== 'stop' && finish !== 'tool_calls') yield { type: 'stop', reason: finish };
     yield { type: 'done' };
   },
 };
-
-export async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx: number;
-      while ((idx = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, idx).replace(/\r$/, '');
-        buffer = buffer.slice(idx + 1);
-        if (line.startsWith('data:')) yield line.slice(5).trim();
-      }
-    }
-    if (buffer.trim()) {
-      const line = buffer.trim();
-      if (line.startsWith('data:')) yield line.slice(5).trim();
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}

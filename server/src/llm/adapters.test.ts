@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { LlmMessage } from './types.js';
 
+// No database in unit tests: the vault never has a fallback key here.
+vi.mock('../vault/vault.js', () => ({ resolveSecretForHost: vi.fn(async () => null) }));
+
 /**
  * Cross-platform streaming adapter tests. Each adapter is driven with a mocked
  * `fetch` that returns a synthetic SSE body, and we assert both the request
@@ -154,7 +157,7 @@ describe('anthropicAdapter', () => {
 });
 
 describe('geminiAdapter', () => {
-  it('streams text and tool calls, embeds key in URL', async () => {
+  it('streams text and tool calls, sends the key in a header (never the URL)', async () => {
     fetchMock.mockResolvedValue(
       sseResponse([
         { candidates: [{ content: { parts: [{ thought: 'wonder ' }] } }] },
@@ -175,7 +178,8 @@ describe('geminiAdapter', () => {
 
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toContain('models/gemini-2.5-flash:streamGenerateContent');
-    expect(String(url)).toContain('key=gk');
+    expect(String(url)).not.toContain('gk');
+    expect(init.headers['x-goog-api-key']).toBe('gk');
     const body = JSON.parse(init.body);
     expect(body.contents[0]).toEqual({ role: 'user', parts: [{ text: 'q' }] });
   });
@@ -212,3 +216,125 @@ describe('readSse', () => {
     expect(lines).toEqual(['{"a":1}', '{"b":2}']);
   });
 });
+
+describe('regressions: streamed tool-call arguments', () => {
+  it('OpenAI: accumulates tool_call fragments by index (id only in the first chunk)', async () => {
+    fetchMock.mockResolvedValue(
+      sseResponse([
+        { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_a', type: 'function', function: { name: 'web_fetch', arguments: '' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"url":' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 1, id: 'call_b', function: { name: 'kb_search', arguments: '{"query":"x"}' } }] } }] },
+        { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"https://a.com"}' } }] } }] },
+        { choices: [{ finish_reason: 'tool_calls', delta: {} }] },
+        '[DONE]',
+      ]),
+    );
+    const { openaiAdapter } = await import('./openai.js');
+    const events = await collect(openaiAdapter.stream([{ role: 'user', content: 'q' }], { model: 'gpt-5.1', apiKey: 'k' }));
+    const calls = events.filter((e) => e.type === 'tool_call');
+    expect(calls).toEqual([
+      { type: 'tool_call', id: 'call_a', name: 'web_fetch', arguments: '{"url":"https://a.com"}' },
+      { type: 'tool_call', id: 'call_b', name: 'kb_search', arguments: '{"query":"x"}' },
+    ]);
+  });
+
+  it('OpenAI official: system goes into messages and max_completion_tokens (not max_tokens/instructions)', async () => {
+    fetchMock.mockResolvedValue(sseResponse([{ choices: [{ delta: { content: 'ok' } }] }]));
+    const { openaiAdapter } = await import('./openai.js');
+    await collect(openaiAdapter.stream([{ role: 'user', content: 'q' }], { model: 'gpt-5.1', apiKey: 'k', system: 'sys', maxTokens: 100 }));
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.instructions).toBeUndefined();
+    expect(body.messages[0]).toEqual({ role: 'system', content: 'sys' });
+    expect(body.max_completion_tokens).toBe(100);
+    expect(body.max_tokens).toBeUndefined();
+  });
+
+  it('OpenAI: a custom base URL without key does not fall back to the official key', async () => {
+    fetchMock.mockResolvedValue(sseResponse([{ choices: [{ delta: { content: 'ok' } }] }]));
+    const { openaiAdapter } = await import('./openai.js');
+    await collect(openaiAdapter.stream([{ role: 'user', content: 'q' }], { model: 'm', baseUrl: 'https://relay.example.com/v1', provider: 'custom' }));
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toBe('https://relay.example.com/v1/chat/completions');
+    expect(init.headers.Authorization).toBeUndefined();
+  });
+
+  it('Anthropic: assembles input_json_delta into the tool arguments', async () => {
+    fetchMock.mockResolvedValue(
+      sseResponse([
+        { type: 'message_start', message: { usage: { input_tokens: 42, output_tokens: 1 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu1', name: 'web_fetch', input: {} } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"url": "https:' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '//a.com"}' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } },
+      ]),
+    );
+    const { anthropicAdapter } = await import('./anthropic.js');
+    const events = await collect(anthropicAdapter.stream([{ role: 'user', content: 'q' }], { model: 'claude-sonnet-4-5', apiKey: 'k' }));
+    const tc = events.find((e) => e.type === 'tool_call');
+    expect(JSON.parse(tc.arguments)).toEqual({ url: 'https://a.com' });
+    expect(events.find((e) => e.type === 'usage')).toEqual({ type: 'usage', promptTokens: 42, completionTokens: 9 });
+  });
+
+  it('Anthropic: system messages in history are lifted into `system`; tool results merged into one user turn', async () => {
+    fetchMock.mockResolvedValue(sseResponse([{ type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } }]));
+    const { anthropicAdapter } = await import('./anthropic.js');
+    const msgs: LlmMessage[] = [
+      { role: 'system', content: '[Summary] earlier' },
+      { role: 'user', content: 'q' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 't', arguments: '{}' }, { id: 'b', name: 't', arguments: '{}' }] },
+      { role: 'tool', content: 'r1', toolCallId: 'a' },
+      { role: 'tool', content: 'r2', toolCallId: 'b' },
+    ];
+    await collect(anthropicAdapter.stream(msgs, { model: 'claude-sonnet-4-5', apiKey: 'k', system: 'base' }));
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.system).toContain('base');
+    expect(body.system).toContain('[Summary] earlier');
+    expect(body.messages.map((m: any) => m.role)).toEqual(['user', 'assistant', 'user']);
+    expect(body.messages[2].content).toHaveLength(2);
+  });
+
+  it('Gemini: functionResponse carries the tool name and thoughtSignature is echoed back', async () => {
+    fetchMock.mockResolvedValue(
+      sseResponse([{ candidates: [{ content: { parts: [{ functionCall: { name: 'file_list', args: {} }, thoughtSignature: 'SIG' }] } }] }]),
+    );
+    const { geminiAdapter } = await import('./gemini.js');
+    const ev = (await collect(geminiAdapter.stream([{ role: 'user', content: 'q' }], { model: 'gemini-3-pro-preview', apiKey: 'gk' }))).find((e) => e.type === 'tool_call');
+    expect(ev.signature).toBe('SIG');
+
+    fetchMock.mockResolvedValue(sseResponse([{ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }]));
+    const msgs: LlmMessage[] = [
+      { role: 'user', content: 'q' },
+      { role: 'assistant', content: '', toolCalls: [{ id: ev.id, name: 'file_list', arguments: '{}', signature: 'SIG' }] },
+      { role: 'tool', content: '[]', toolCallId: ev.id }, // no name: resolved from the call
+    ];
+    await collect(geminiAdapter.stream(msgs, { model: 'gemini-3-pro-preview', apiKey: 'gk' }));
+    const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+    const model = body.contents.find((m: any) => m.role === 'model');
+    expect(model.parts[0].thoughtSignature).toBe('SIG');
+    const resp = body.contents.find((m: any) => m.parts?.some?.((p: any) => p.functionResponse));
+    expect(resp.parts[0].functionResponse.name).toBe('file_list');
+  });
+
+  it('Gemini: thought parts are reasoning, not answer text', async () => {
+    fetchMock.mockResolvedValue(sseResponse([{ candidates: [{ content: { parts: [{ text: 'thinking...', thought: true }, { text: 'answer' }] } }] }]));
+    const { geminiAdapter } = await import('./gemini.js');
+    const events = await collect(geminiAdapter.stream([{ role: 'user', content: 'q' }], { model: 'gemini-2.5-pro', apiKey: 'gk' }));
+    expect(events.filter((e) => e.type === 'delta').map((e) => e.text)).toEqual(['answer']);
+    expect(events.some((e) => e.type === 'reasoning' && e.text === 'thinking...')).toBe(true);
+  });
+
+  it('readSse joins multi-line data fields', async () => {
+    const { readSse } = await import('./sse.js');
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode('data: {"a":\ndata: 1}\n\n: keepalive\n\n'));
+        c.close();
+      },
+    });
+    const out: string[] = [];
+    for await (const l of readSse(body)) out.push(l);
+    expect(out).toEqual(['{"a":\n1}']);
+  });
+});
+

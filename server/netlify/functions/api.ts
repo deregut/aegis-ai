@@ -1,12 +1,8 @@
-// Netlify function entrypoint.
-//
-// Netlify runs Node, so the `pg` DB client and `createApp()` path work
-// unchanged. Static SPA hosting is delegated to Netlify (web/dist); this
-// function serves the API only.
+// Netlify Functions (v2) entrypoint: Request -> Response, streaming capable.
+// `config.path` routes /api/* to this function, so no redirect rule is needed.
 import { handle } from '@hono/netlify';
 import { createApp } from '../../src/app.js';
-import { setEnv } from '../../src/env.js';
 
-setEnv(process.env as Record<string, unknown>);
+export default handle(createApp());
 
-export const handler = handle(createApp());
+export const config = { path: '/api/*' };

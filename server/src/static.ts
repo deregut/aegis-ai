@@ -13,6 +13,7 @@ const WEB_DIST = join(__dirname, '..', '..', 'web', 'dist');
 export function registerSpa(app: Hono): void {
   app.use('*', serveStatic({ root: WEB_DIST }));
   app.get('*', async (c) => {
+    if (c.req.path.startsWith('/api/') || c.req.path === '/api') return c.json({ error: 'not found' }, 404);
     try {
       const html = await readFile(join(WEB_DIST, 'index.html'), 'utf8');
       return c.html(html);

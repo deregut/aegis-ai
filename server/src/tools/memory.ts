@@ -1,42 +1,96 @@
 import { db } from '../db/client.js';
 import { memories } from '../db/schema.js';
-import { and, eq, isNull, desc } from 'drizzle-orm';
-import { sql } from 'drizzle-orm';
-import { registerTool } from './registry.js';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { registerTool, type ToolContext } from './registry.js';
 import { embedTexts } from '../llm/embeddings.js';
+import { cosineDistance } from '../lib/vector.js';
+import { rowsOf } from '../lib/sqlutil.js';
+import { logger } from '../lib/logger.js';
 
-/** Vector search for memories in a scope (used for top-K recall every turn). */
+export type MemoryScope = 'global' | 'project' | 'conversation';
+
+export interface RecalledMemory {
+  id: string;
+  content: string;
+  scope: string;
+  score: number;
+}
+
+function scopeFilter(scope: MemoryScope, projectId?: string | null, conversationId?: string | null) {
+  if (scope === 'project') return projectId ? and(eq(memories.scope, 'project'), eq(memories.projectId, projectId)) : null;
+  if (scope === 'conversation') return conversationId ? and(eq(memories.scope, 'conversation'), eq(memories.conversationId, conversationId)) : null;
+  return eq(memories.scope, 'global');
+}
+
+/** Vector search for memories in a scope (top-K recall every turn). Accepts a precomputed query vector. */
 export async function recallMemories(opts: {
   query: string;
-  scope: 'global' | 'project' | 'conversation';
+  scope: MemoryScope;
   projectId?: string | null;
   conversationId?: string | null;
   topK?: number;
-}): Promise<{ id: string; content: string; scope: string }[]> {
-  const topK = opts.topK ?? 5;
+  vector?: number[];
+}): Promise<RecalledMemory[]> {
+  const where = scopeFilter(opts.scope, opts.projectId, opts.conversationId);
+  if (!where) return [];
+  const topK = Math.min(Math.max(opts.topK ?? 5, 1), 50);
   try {
-    const { vectors } = await embedTexts([opts.query]);
-    const v = vectors[0];
-    const where: any[] = [eq(memories.scope, opts.scope)];
-    if (opts.scope === 'project' && opts.projectId) where.push(eq(memories.projectId, opts.projectId));
-    if (opts.scope === 'conversation' && opts.conversationId) where.push(eq(memories.conversationId, opts.conversationId));
-    const criterion = and(...where);
-    const rows = await db.execute(
-      sql`SELECT id, content, scope, 1 - (embedding <=> ${'[' + v.join(',') + ']'}::vector) AS score
+    const v = opts.vector ?? (await embedTexts([opts.query], 'query')).vectors[0];
+    const { distance, filter } = cosineDistance(sql`embedding`, v);
+    const rows = rowsOf<{ id: string; content: string; scope: string; score: number }>(
+      await db.execute(sql`SELECT id, content, scope, 1 - ${distance} AS score
           FROM memories
-          WHERE ${criterion} AND embedding IS NOT NULL
-          ORDER BY embedding <=> ${'[' + v.join(',') + ']'}::vector
-          LIMIT ${topK}`,
+          WHERE ${where} AND ${filter}
+          ORDER BY ${distance}
+          LIMIT ${topK}`),
     );
-    return (rows as unknown as any[]).map((r) => ({ id: String(r.id), content: String(r.content), scope: String(r.scope) }));
+    if (rows.length) {
+      await db.execute(sql`UPDATE memories SET last_recalled_at = now() WHERE id IN (${sql.join(rows.map((r) => sql`${r.id}::uuid`), sql`, `)})`).catch(() => {});
+    }
+    return rows.map((r) => ({ id: String(r.id), content: String(r.content), scope: String(r.scope), score: Number(r.score) }));
   } catch (e) {
+    logger.warn({ err: e, scope: opts.scope }, 'memory recall failed');
     return [];
   }
 }
 
+async function embedOrNull(content: string): Promise<number[] | null> {
+  try {
+    return (await embedTexts([content])).vectors[0];
+  } catch (err) {
+    logger.warn({ err }, 'embedding unavailable; storing memory without vector');
+    return null;
+  }
+}
+
+/** Memory ids the current context may modify (its own scopes only). */
+function ownedBy(ctx: ToolContext) {
+  const parts = [eq(memories.scope, 'global')];
+  if (ctx.projectId) parts.push(and(eq(memories.scope, 'project'), eq(memories.projectId, ctx.projectId))!);
+  if (ctx.conversationId) parts.push(and(eq(memories.scope, 'conversation'), eq(memories.conversationId, ctx.conversationId))!);
+  return sql`(${sql.join(parts, sql` OR `)})`;
+}
+
+export async function saveMemory(content: string, scope: MemoryScope, ctx: ToolContext) {
+  if (scope === 'project' && !ctx.projectId) throw new Error('No project context for a project-scoped memory.');
+  if (scope === 'conversation' && !ctx.conversationId) throw new Error('No conversation context for a conversation-scoped memory.');
+  const embedding = await embedOrNull(content);
+  const [row] = await db
+    .insert(memories)
+    .values({
+      scope,
+      content,
+      projectId: scope === 'project' ? ctx.projectId! : null,
+      conversationId: scope === 'conversation' ? ctx.conversationId! : null,
+      embedding: embedding as any,
+    })
+    .returning();
+  return row;
+}
+
 registerTool({
   name: 'memory_save',
-  description: 'Save a durable memory. Scope: global, project, or conversation. The assistant and the UI use this so facts persist across conversations.',
+  description: 'Save a durable memory. Scope: global (default), project, or conversation. Use for facts that should persist across conversations.',
   schema: {
     type: 'object',
     properties: {
@@ -47,22 +101,15 @@ registerTool({
   },
   permission: 'safe',
   async run(input, ctx) {
-    const scope = (input.scope as string) ?? 'global';
-    const content = String(input.content);
-    let embedding: number[] | null = null;
+    const scope = (['global', 'project', 'conversation'].includes(String(input.scope)) ? input.scope : 'global') as MemoryScope;
+    const content = String(input.content ?? '').trim();
+    if (!content) return { ok: false, content: 'content required', isError: true };
     try {
-      const { vectors } = await embedTexts([content]);
-      embedding = vectors[0];
-    } catch { /* embeddings unavailable — store without */ }
-    let row;
-    if (scope === 'conversation') {
-      [row] = await db.insert(memories).values({ scope, conversationId: ctx.conversationId ?? null, content, embedding: embedding as any }).returning();
-    } else if (scope === 'project') {
-      [row] = await db.insert(memories).values({ scope, projectId: ctx.projectId ?? null, content, embedding: embedding as any }).returning();
-    } else {
-      [row] = await db.insert(memories).values({ scope, content, embedding: embedding as any }).returning();
+      const row = await saveMemory(content, scope, ctx);
+      return { ok: true, content: `Memory saved (scope=${scope}, id=${row.id}).` };
+    } catch (e) {
+      return { ok: false, content: (e as Error).message, isError: true };
     }
-    return { ok: true, content: `Memory saved (scope=${scope}, id=${row.id}).` };
   },
 });
 
@@ -73,41 +120,60 @@ registerTool({
   permission: 'readonly',
   readonly: true,
   async run(input, ctx) {
-    const q = String(input.query);
-    const limit = Math.min(Number(input.limit) || 5, 20);
-    const global = await recallMemories({ query: q, scope: 'global', topK: Math.ceil(limit / 2) });
-    let project: Awaited<ReturnType<typeof recallMemories>> = [];
-    let conv: Awaited<ReturnType<typeof recallMemories>> = [];
-    if (ctx.projectId) project = await recallMemories({ query: q, scope: 'project', projectId: ctx.projectId, topK: Math.ceil(limit / 2) });
-    if (ctx.conversationId) conv = await recallMemories({ query: q, scope: 'conversation', conversationId: ctx.conversationId, topK: 3 });
-    const all = [...global, ...project, ...conv];
+    const q = String(input.query ?? '');
+    const limit = Math.min(Number(input.limit) || 6, 20);
+    let vector: number[] | undefined;
+    try {
+      vector = (await embedTexts([q], 'query')).vectors[0];
+    } catch (e) {
+      return { ok: false, content: `memory search unavailable: ${(e as Error).message}`, isError: true };
+    }
+    const [g, p, c] = await Promise.all([
+      recallMemories({ query: q, vector, scope: 'global', topK: limit }),
+      recallMemories({ query: q, vector, scope: 'project', projectId: ctx.projectId, topK: limit }),
+      recallMemories({ query: q, vector, scope: 'conversation', conversationId: ctx.conversationId, topK: limit }),
+    ]);
+    const all = [...g, ...p, ...c].sort((a, b) => b.score - a.score).slice(0, limit);
     if (!all.length) return { ok: true, content: '(no memories found)' };
-    return { ok: true, content: all.map((m) => `[${m.scope}] ${m.content}`).join('\n'), data: all };
+    return { ok: true, content: all.map((m) => `[${m.scope}] (${m.id}) ${m.content}`).join('\n'), data: all };
   },
 });
 
 registerTool({
   name: 'memory_update',
-  description: 'Update a memory by id (id from memory_search).',
+  description: 'Update a memory by id (id from memory_search). Only memories in the current global/project/conversation scope can be changed.',
   schema: { type: 'object', properties: { id: { type: 'string' }, content: { type: 'string' } }, required: ['id', 'content'] },
   permission: 'safe',
-  async run(input) {
+  async run(input, ctx) {
     const id = String(input.id);
-    const content = String(input.content);
-    let embedding: number[] | null = null;
-    try { const { vectors } = await embedTexts([content]); embedding = vectors[0]; } catch {}
-    await db.update(memories).set({ content, embedding: embedding as any, updatedAt: new Date() }).where(eq(memories.id, id));
-    return { ok: true, content: 'Memory updated.' };
+    const content = String(input.content ?? '').trim();
+    if (!content) return { ok: false, content: 'content required', isError: true };
+    const embedding = await embedOrNull(content);
+    const rows = await db
+      .update(memories)
+      .set({ content, embedding: embedding as any, updatedAt: new Date() })
+      .where(and(eq(memories.id, id), ownedBy(ctx)))
+      .returning({ id: memories.id });
+    return rows.length ? { ok: true, content: 'Memory updated.' } : { ok: false, content: 'Memory not found in this context.', isError: true };
   },
 });
 
 registerTool({
   name: 'memory_delete',
-  description: 'Delete a memory by id.',
+  description: 'Delete a memory by id (current global/project/conversation scope only).',
   schema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
   permission: 'safe',
-  async run(input) {
-    await db.delete(memories).where(eq(memories.id, String(input.id)));
-    return { ok: true, content: 'Memory deleted.' };
+  async run(input, ctx) {
+    const rows = await db.delete(memories).where(and(eq(memories.id, String(input.id)), ownedBy(ctx))).returning({ id: memories.id });
+    return rows.length ? { ok: true, content: 'Memory deleted.' } : { ok: false, content: 'Memory not found in this context.', isError: true };
   },
 });
+
+/** Backfill vectors for memories stored while no embedding provider was available. */
+export async function backfillMemoryEmbeddings(limit = 50): Promise<number> {
+  const rows = await db.select({ id: memories.id, content: memories.content }).from(memories).where(isNull(memories.embedding)).limit(limit);
+  if (!rows.length) return 0;
+  const { vectors } = await embedTexts(rows.map((r) => r.content));
+  for (let i = 0; i < rows.length; i++) await db.update(memories).set({ embedding: vectors[i] as any }).where(eq(memories.id, rows[i].id));
+  return rows.length;
+}

@@ -1,7 +1,15 @@
+# Set the site's Base directory to `server` (this file's folder).
 [build]
-  command = "npm run build -w server && npm run build -w web"
+  command = "cd .. && npm install && npm run build -w web"
   publish = "../web/dist"
   functions = "netlify/functions"
 
 [functions]
   node_bundler = "esbuild"
+
+# SPA fallback for client-side routes. /api/* is handled first by the
+# function's `config.path`, so it is never rewritten to index.html.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

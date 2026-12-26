@@ -1,4 +1,4 @@
-import { resolveSecretForHost } from '../vault/vault.js';
+import { resolveProviderApiKey } from '../settings/providers.js';
 import { logger } from '../lib/logger.js';
 
 export interface RerankInput {
@@ -25,7 +25,8 @@ export async function rerankDocuments(input: RerankInput, cfg?: {
 
   if (!cfg) return documents.slice(0, topN).map((d) => ({ id: d.id, content: d.content, score: 1 }));
 
-  const key = cfg.vaultSecret ? await resolveSecretForHost(cfg.vaultSecret, '*') : undefined;
+  const endpoint = cfg.baseUrl || (cfg.provider === 'cohere' ? 'https://api.cohere.com/v2/rerank' : cfg.provider === 'jina' ? 'https://api.jina.ai/v1/rerank' : '');
+  const key = endpoint ? await resolveProviderApiKey(cfg.vaultSecret, endpoint) : undefined;
   if (!key) {
     logger.warn('rerank: no api key');
     return documents.slice(0, topN).map((d) => ({ id: d.id, content: d.content, score: 1 }));

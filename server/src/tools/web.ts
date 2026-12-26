@@ -1,67 +1,134 @@
 import { registerTool } from './registry.js';
-import { assertPublicUrl } from './ssrf.js';
+import { safeFetch } from './ssrf.js';
+import { getSetting } from '../settings/store.js';
+import { resolveSecretRef } from '../vault/vault.js';
 
 const MAX_FETCH_BYTES = 4_000_000; // 4MB
-const MAX_REDIRECTS = 5;
 
-async function fetchWithRedirects(url: URL, redirects = 0): Promise<Response> {
-  if (redirects > MAX_REDIRECTS) throw new Error('too many redirects');
-  const res = await fetch(url.toString());
-  if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
-    const next = new URL(res.headers.get('location')!, url);
-    await assertPublicUrl(next.toString());
-    return fetchWithRedirects(next, redirects + 1);
-  }
-  return res;
+function decodeEntities(s: string): string {
+  return s
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(Number(n)));
 }
 
-function stripHtml(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
+export function stripHtml(html: string): string {
+  return decodeEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr)[^>]*>/gi, '\n')
+      .replace(/<[^>]+>/g, ' '),
+  )
+    .replace(/[ \t\f\v\r]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n\n')
     .trim();
 }
 
 registerTool({
   name: 'web_fetch',
-  description: 'Fetch a web page and return its visible text. Use for reading pages on the web.',
+  description: 'Fetch a public web page and return its visible text. Use for reading pages on the web.',
   schema: {
     type: 'object',
     properties: {
       url: { type: 'string', description: 'http(s) URL to fetch' },
-      maxChars: { type: 'integer', description: 'Maximum characters to return (default 8000)' },
+      maxChars: { type: 'integer', description: 'Maximum characters to return (default 8000, max 20000)' },
     },
     required: ['url'],
   },
   permission: 'readonly',
   readonly: true,
-  async run(input) {
-    const raw = String(input.url ?? '');
-    let url: URL;
+  async run(input, ctx) {
+    let res;
     try {
-      url = await assertPublicUrl(raw);
+      res = await safeFetch(String(input.url ?? ''), {
+        maxBytes: MAX_FETCH_BYTES,
+        signal: ctx.signal,
+        headers: { 'user-agent': 'AegisAI/1.1 (+web_fetch)', accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5' },
+      });
     } catch (e) {
       return { ok: false, content: (e as Error).message, isError: true };
     }
-    const res = await fetchWithRedirects(url);
-    if (!res.ok) return { ok: false, content: `HTTP ${res.status}`, isError: true };
+    if (res.status < 200 || res.status >= 300) return { ok: false, content: `HTTP ${res.status}`, isError: true };
     const ct = res.headers.get('content-type') ?? '';
-    let text = '';
+    const raw = new TextDecoder().decode(res.body);
+    let text: string;
     if (ct.includes('json')) {
-      text = JSON.stringify(await res.json(), null, 2);
-    } else if (ct.includes('text') || ct.includes('html') || ct.includes('xml') || ct.includes('markdown') || ct.includes('md')) {
-      const rawText = await res.text();
-      text = ct.includes('html') ? stripHtml(rawText) : rawText;
+      try {
+        text = JSON.stringify(JSON.parse(raw), null, 2);
+      } catch {
+        text = raw;
+      }
+    } else if (/text|html|xml|markdown/.test(ct) || !ct) {
+      text = ct.includes('html') || /^\s*</.test(raw) ? stripHtml(raw) : raw;
     } else {
       return { ok: false, content: `Unsupported content-type: ${ct}`, isError: true };
     }
-    const max = Math.min(Number(input.maxChars) || 8000, 20000);
+    const max = Math.min(Math.max(Number(input.maxChars) || 8000, 100), 20000);
     const sliced = text.slice(0, max);
-    return { ok: true, content: sliced.length < text.length ? sliced + '\n...[truncated]' : sliced };
+    const cut = sliced.length < text.length || res.truncated;
+    return { ok: true, content: cut ? sliced + '\n...[truncated]' : sliced, data: { url: res.url, status: res.status } };
   },
 });
+
+/** settings key `search_provider`: { provider: 'tavily' | 'brave' | 'serper', vaultSecret: '<secret name or id>' } */
+interface SearchConfig {
+  provider: 'tavily' | 'brave' | 'serper';
+  vaultSecret: string;
+}
+
+interface SearchHit {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+async function search(cfg: SearchConfig, q: string, max: number, signal?: AbortSignal): Promise<SearchHit[]> {
+  if (cfg.provider === 'tavily') {
+    const key = await resolveSecretRef(cfg.vaultSecret, 'api.tavily.com');
+    if (!key) throw new Error('search key not found or not bound to api.tavily.com');
+    const res = await fetch('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify({ query: q, max_results: max }),
+      signal,
+    });
+    if (!res.ok) throw new Error(`tavily HTTP ${res.status}`);
+    const j: any = await res.json();
+    return (j.results ?? []).map((r: any) => ({ title: r.title, url: r.url, snippet: r.content ?? '' }));
+  }
+  if (cfg.provider === 'brave') {
+    const key = await resolveSecretRef(cfg.vaultSecret, 'api.search.brave.com');
+    if (!key) throw new Error('search key not found or not bound to api.search.brave.com');
+    const res = await fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=${max}`, {
+      headers: { accept: 'application/json', 'x-subscription-token': key },
+      signal,
+    });
+    if (!res.ok) throw new Error(`brave HTTP ${res.status}`);
+    const j: any = await res.json();
+    return (j.web?.results ?? []).map((r: any) => ({ title: r.title, url: r.url, snippet: stripHtml(r.description ?? '') }));
+  }
+  if (cfg.provider === 'serper') {
+    const key = await resolveSecretRef(cfg.vaultSecret, 'google.serper.dev');
+    if (!key) throw new Error('search key not found or not bound to google.serper.dev');
+    const res = await fetch('https://google.serper.dev/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': key },
+      body: JSON.stringify({ q, num: max }),
+      signal,
+    });
+    if (!res.ok) throw new Error(`serper HTTP ${res.status}`);
+    const j: any = await res.json();
+    return (j.organic ?? []).map((r: any) => ({ title: r.title, url: r.link, snippet: r.snippet ?? '' }));
+  }
+  throw new Error(`unknown search provider ${(cfg as any).provider}`);
+}
 
 registerTool({
   name: 'web_search',
@@ -70,23 +137,30 @@ registerTool({
     type: 'object',
     properties: {
       query: { type: 'string', description: 'search keywords' },
-      maxResults: { type: 'integer', description: 'number of results (1-10)', default: 5 },
+      maxResults: { type: 'integer', description: 'number of results (1-10, default 5)' },
     },
     required: ['query'],
   },
   permission: 'readonly',
   readonly: true,
-  async run(input) {
-    const q = String(input.query ?? '');
+  async run(input, ctx) {
+    const q = String(input.query ?? '').trim();
+    if (!q) return { ok: false, content: 'query required', isError: true };
     const max = Math.min(Math.max(Number(input.maxResults) || 5, 1), 10);
-    // Fallback: no built-in search engine dependency — this is a placeholder
-    // that a configured search provider (e.g. a Tavily/Brave/Serper key in
-    // the vault) would back. Without a provider, we return a helpful message.
-    return {
-      ok: true,
-      content:
-        'Web search requires a search provider API key. Configure one in the vault (kind "search") ' +
-        `and it will be used here. Query: "${q}" (max ${max}).`,
-    };
+    const cfg = await getSetting<SearchConfig>('search_provider');
+    if (!cfg?.provider || !cfg.vaultSecret) {
+      return {
+        ok: false,
+        isError: true,
+        content: 'Web search is not configured. In Settings choose a search provider (Tavily, Brave or Serper) and the vault secret holding its API key.',
+      };
+    }
+    try {
+      const hits = (await search(cfg, q, max, ctx.signal)).slice(0, max);
+      if (!hits.length) return { ok: true, content: '(no results)', data: [] };
+      return { ok: true, content: hits.map((h, i) => `[${i + 1}] ${h.title}\n${h.url}\n${h.snippet}`).join('\n\n'), data: hits };
+    } catch (e) {
+      return { ok: false, content: `web_search failed: ${(e as Error).message}`, isError: true };
+    }
   },
 });

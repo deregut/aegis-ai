@@ -17,12 +17,14 @@ import {
 import { sql } from 'drizzle-orm';
 
 /**
- * pgvector support: a fixed-size vector column (max supported dimension) and a
- * computed-as-text variant, so we can use partial HNSW indexes per dimension.
+ * pgvector support: an *untyped* `vector` column so any embedding dimension can
+ * be stored. Search uses partial expression indexes per dimension, e.g.
+ * `USING hnsw ((embedding::vector(1024)) vector_cosine_ops) WHERE vector_dims(embedding) = 1024`
+ * (see drizzle/0001_schema.sql and lib/vector.ts).
  */
-const vector3072 = customType<{ data: number[] | null; driverData: string | null }>({
+const vectorAny = customType<{ data: number[] | null; driverData: string | null }>({
   dataType() {
-    return 'vector(1536)';
+    return 'vector';
   },
   toDriver(value) {
     return value && value.length ? `[${value.join(',')}]` : null;
@@ -38,13 +40,15 @@ const vector3072 = customType<{ data: number[] | null; driverData: string | null
   },
 });
 
-export const vectorCol = vector3072;
+export const vectorCol = vectorAny;
 
 // ── owners (single-user) ──────────────────────────────────────────────────────
 export const owners = pgTable('owners', {
   id: uuid('id').defaultRandom().primaryKey(),
   passwordHash: text('password_hash').notNull(),
   salt: text('salt').notNull(),
+  /** Bumped on password change / "log out everywhere"; embedded in session tokens. */
+  sessionVersion: integer('session_version').notNull().default(1),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -58,7 +62,7 @@ export const settings = pgTable('settings', {
 // ── secrets vault (AES-256-GCM encrypted) ─────────────────────────────────────
 export const secrets = pgTable('secrets', {
   id: uuid('id').defaultRandom().primaryKey(),
-  name: text('name').notNull(),
+  name: text('name').notNull().unique(),
   kind: text('kind').notNull().default('generic'),
   ciphertext: text('ciphertext').notNull(),
   iv: text('iv').notNull(),
@@ -104,6 +108,7 @@ export const messages = pgTable(
     content: text('content').notNull().default(''),
     reasoning: text('reasoning'),
     toolCallId: text('tool_call_id'),
+    toolName: text('tool_name'),
     toolCalls: jsonb('tool_calls'),
     orderNum: integer('order_num').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -173,7 +178,7 @@ export const knowledgeChunks = pgTable(
     chunkIndex: integer('chunk_index').notNull().default(0),
     content: text('content').notNull(),
     searchText: text('search_text').notNull().default(''),
-    embedding: vector3072('embedding'),
+    embedding: vectorAny('embedding'),
     tokens: integer('tokens').notNull().default(0),
     meta: jsonb('meta'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -193,7 +198,7 @@ export const memories = pgTable(
     projectId: uuid('project_id').references(() => projects.id, { onDelete: 'cascade' }),
     conversationId: uuid('conversation_id').references(() => conversations.id, { onDelete: 'cascade' }),
     content: text('content').notNull(),
-    embedding: vector3072('embedding'),
+    embedding: vectorAny('embedding'),
     lastRecalledAt: timestamp('last_recalled_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -296,9 +301,13 @@ export const groupChatMessages = pgTable(
 export const approvals = pgTable('approvals', {
   id: uuid('id').defaultRandom().primaryKey(),
   agentId: uuid('agent_id'),
+  projectId: uuid('project_id'),
+  conversationId: uuid('conversation_id'),
+  kind: text('kind').notNull().default('tool'), // tool | question
   tool: text('tool').notNull(),
   input: jsonb('input').notNull(),
-  status: text('status').notNull().default('pending'), // pending|approved|denied
+  status: text('status').notNull().default('pending'), // pending|approved|denied|expired
+  answer: text('answer'),
   decisionToken: text('decision_token'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   decidedAt: timestamp('decided_at', { withTimezone: true }),
@@ -366,7 +375,7 @@ export const usageEvents = pgTable(
 
 export const spendCaps = pgTable('spend_caps', {
   id: uuid('id').defaultRandom().primaryKey(),
-  scope: text('scope').notNull(), // daily | monthly
+  scope: text('scope').notNull().unique(), // daily | monthly
   limitUsd: numeric('limit_usd', { precision: 14, scale: 6 }).notNull(),
   warningPct: integer('warning_pct').notNull().default(80),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -392,6 +401,24 @@ export const backups = pgTable('backups', {
   s3Key: text('s3_key').notNull(),
   size: bigint('size', { mode: 'number' }).notNull().default(0),
   status: text('status').notNull().default('created'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// ── auth: login throttling ────────────────────────────────────────────────────
+export const authAttempts = pgTable('auth_attempts', {
+  key: text('key').primaryKey(), // "ip:<addr>" or "global"
+  failures: integer('failures').notNull().default(0),
+  windowStart: timestamp('window_start', { withTimezone: true }).defaultNow().notNull(),
+  lockedUntil: timestamp('locked_until', { withTimezone: true }),
+});
+
+// ── API tokens (Bearer auth for MCP/A2A/automation clients) ──────────────────
+export const apiTokens = pgTable('api_tokens', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: text('name').notNull(),
+  tokenHash: text('token_hash').notNull().unique(),
+  prefix: text('prefix').notNull(),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

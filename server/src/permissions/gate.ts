@@ -1,53 +1,42 @@
 import { db } from '../db/client.js';
-import { projects, approvals, agents } from '../db/schema.js';
+import { projects, agents } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 
 export type PermissionMode = 'readonly' | 'smart' | 'root';
+const ORDER: Record<PermissionMode, number> = { readonly: 0, smart: 1, root: 2 };
 
-/**
- * Determines whether a dangerous tool call is permitted in a given context.
- * - 'root': always permitted.
- * - 'smart': create an approval record; the run is paused until decided.
- * - 'readonly': reject (dangerous tools never run in readonly mode).
- */
-export async function checkPermission(opts: {
-  tool: string;
-  projectId?: string | null;
-  agentId?: string | null;
-  input: unknown;
-}): Promise<{ permitted: boolean; approvalId?: string; reason?: string }> {
-  let mode: PermissionMode = 'smart';
-
-  if (opts.agentId) {
-    const [a] = await db.select().from(agents).where(eq(agents.id, opts.agentId));
-    if (a) mode = (a.permissionMode as PermissionMode) || 'smart';
-  } else if (opts.projectId) {
-    const [p] = await db.select().from(projects).where(eq(projects.id, opts.projectId));
-    if (p) mode = (p.permissionMode as PermissionMode) || 'smart';
-  }
-
-  if (mode === 'root') return { permitted: true };
-  if (mode === 'readonly') {
-    return { permitted: false, reason: `Tool ${opts.tool} is blocked in readonly mode.` };
-  }
-
-  // smart → ask
-  const [approval] = await db
-    .insert(approvals)
-    .values({
-      agentId: opts.agentId ?? null,
-      tool: opts.tool,
-      input: opts.input as object,
-      status: 'pending',
-      decisionToken: crypto.randomUUID(),
-    })
-    .returning();
-
-  return { permitted: false, approvalId: approval.id, reason: `Awaiting approval for tool ${opts.tool}.` };
+export function normalizeMode(m: unknown, fallback: PermissionMode = 'smart'): PermissionMode {
+  return m === 'readonly' || m === 'smart' || m === 'root' ? m : fallback;
 }
 
-/** Whether an approval is still pending. */
-export async function isPending(approvalId: string): Promise<boolean> {
-  const [row] = await db.select().from(approvals).where(eq(approvals.id, approvalId));
-  return !!row && row.status === 'pending';
+/** The more restrictive of two modes. */
+export function minMode(a: PermissionMode, b: PermissionMode): PermissionMode {
+  return ORDER[a] <= ORDER[b] ? a : b;
+}
+
+/**
+ * Effective mode for a run: the agent's mode when running as an agent, else
+ * the project's, else smart. An explicit request can only make it stricter
+ * unless `allowEscalation` is set (the owner's own chat UI).
+ */
+export async function resolveMode(opts: {
+  agentId?: string | null;
+  projectId?: string | null;
+  requested?: unknown;
+  cap?: PermissionMode;
+  allowEscalation?: boolean;
+}): Promise<PermissionMode> {
+  let base: PermissionMode = 'smart';
+  if (opts.agentId) {
+    const [a] = await db.select().from(agents).where(eq(agents.id, opts.agentId));
+    if (a) base = normalizeMode(a.permissionMode);
+  } else if (opts.projectId) {
+    const [p] = await db.select().from(projects).where(eq(projects.id, opts.projectId));
+    if (p) base = normalizeMode(p.permissionMode);
+  }
+  let mode = base;
+  const requested = opts.requested === undefined ? undefined : normalizeMode(opts.requested, base);
+  if (requested) mode = opts.allowEscalation ? requested : minMode(base, requested);
+  if (opts.cap) mode = minMode(mode, opts.cap);
+  return mode;
 }
