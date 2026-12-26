@@ -1,0 +1,13 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.markdown-body { line-height: 1.7; word-wrap: break-word; }
+.markdown-body pre { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 12px; overflow-x: auto; }
+.markdown-body code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.markdown-body :not(pre) > code { background: #1e293b; padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }
+.markdown-body table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+.markdown-body th, .markdown-body td { border: 1px solid #1e293b; padding: 6px 10px; }
+.markdown-body blockquote { border-left: 3px solid #6366f1; padding-left: 12px; color: #94a3b8; }
+.markdown-body h1, .markdown-body h2, .markdown-body h3 { margin: 12px 0 6px; }
+.katex { font-size: 1.05em; }

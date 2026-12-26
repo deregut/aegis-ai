@@ -1,0 +1,68 @@
+import type { InputHTMLAttributes, ButtonHTMLAttributes, ReactNode } from 'react';
+
+const inputStyle: React.CSSProperties = {
+  background: '#111827',
+  border: '1px solid #1f2937',
+  borderRadius: 8,
+  padding: '8px 12px',
+  color: '#e5e7eb',
+  width: '100%',
+  fontSize: 14,
+  outline: 'none',
+};
+
+export function Input(props: InputHTMLAttributes<HTMLInputElement>) {
+  return <input {...props} style={{ ...inputStyle, ...(props.style ?? {}) }} />;
+}
+
+export function Textarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  return <textarea {...props} style={{ ...inputStyle, minHeight: 80, fontFamily: 'inherit', ...(props.style ?? {}) }} />;
+}
+
+export function Select(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
+  return <select {...props} style={{ ...inputStyle, ...(props.style ?? {}) }} />;
+}
+
+export function Button({ children, variant = 'primary', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'ghost' | 'danger' }) {
+  const bg = variant === 'danger' ? '#b91c1c' : variant === 'ghost' ? 'transparent' : '#3730a3';
+  const border = variant === 'ghost' ? '1px solid #1f2937' : '1px solid transparent';
+  return (
+    <button
+      {...props}
+      style={{
+        background: bg,
+        border,
+        color: variant === 'ghost' ? '#cbd5e1' : '#fff',
+        borderRadius: 8,
+        padding: '8px 16px',
+        fontSize: 14,
+        cursor: props.disabled ? 'not-allowed' : 'pointer',
+        opacity: props.disabled ? 0.5 : 1,
+        ...(props.style ?? {}),
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+export function Card({ title, children, actions }: { title?: string; children: ReactNode; actions?: ReactNode }) {
+  return (
+    <div style={{ border: '1px solid #1f2937', borderRadius: 12, background: '#111827', padding: 16, marginBottom: 16 }}>
+      <div style={{ display: 'flex', alignItems: 'center', marginBottom: title ? 12 : 0 }}>
+        {title && <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: '#f1f5f9' }}>{title}</h3>}
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>{actions}</div>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div style={{ border: '1px solid #1f2937', borderRadius: 10, background: '#0f172a', padding: '12px 16px', minWidth: 140 }}>
+      <div style={{ fontSize: 12, color: '#6b7280' }}>{label}</div>
+      <div style={{ fontSize: 20, fontWeight: 700, color: '#fff', marginTop: 4 }}>{value}</div>
+    </div>
+  );
+}

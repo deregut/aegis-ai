@@ -1,0 +1,46 @@
+{
+  "name": "@aegis/server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx src/db/migrate.ts",
+    "db:migrate:deploy": "tsx src/db/migrate.ts",
+    "deploy:workers": "wrangler deploy",
+    "build:workers": "wrangler deploy --dry-run --outdir dist/worker-build",
+    "deploy:vercel": "vercel --prod",
+    "deploy:netlify": "netlify deploy --prod"
+  },
+  "dependencies": {
+    "@hono/cloudflare-workers": "^1.0.1",
+    "@hono/netlify": "^1.0.2",
+    "@hono/node-server": "^2.2.0",
+    "@hono/vercel": "^1.0.1",
+    "@neondatabase/serverless": "^1.2.2",
+    "aws4fetch": "^1.0.20",
+    "dotenv": "^18.0.10",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^5.0.5",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "quickjs-emscripten": "^0.32.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist/netlify",
+    "types": ["node"]
+  },
+  "include": ["netlify/**/*.ts", "src/**/*.ts"],
+  "exclude": ["node_modules", "dist", "src/worker.ts"]
+}

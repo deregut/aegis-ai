@@ -1,0 +1,27 @@
+name = "aegis-ai"
+main = "src/worker.ts"
+compatibility_date = "2025-08-01"
+workers_dev = true
+
+# Map the Node `pg`-backed client to the Neon HTTP edge client for the Worker
+# bundle, so node-postgres (which needs TCP net/tls sockets) never enters the
+# Worker bundle. Both relative specifier forms appear across src/.
+[alias]
+"../db/client.js" = "./src/db/edge-client.ts"
+"./db/client.js" = "./src/db/edge-client.ts"
+"dotenv/config" = "./edge-stubs/dotenv-config.js"
+"dotenv" = "./edge-stubs/dotenv-config.js"
+
+[vars]
+AUTO_MIGRATE = "false"
+NODE_ENV = "production"
+
+# Cron trigger: run the scheduler tick every 30 minutes. The tick is guarded
+# by CRON_SECRET when invoked over HTTP; Cron Triggers call the exported
+# scheduled() handler directly.
+[triggers]
+crons = ["0 */30 * * * *"]
+
+# Placeholder for real secrets. Provide via `wrangler secret put` in CI/release.
+# DATABASE_URL, S3_*, ENCRYPTION_KEY, SESSION_SECRET, OWNER_PASSWORD,
+# CRON_SECRET, CORS_ORIGIN.
