@@ -77,10 +77,13 @@ registerTool({
   },
 });
 
-/** settings key `search_provider`: { provider: 'tavily' | 'serper', vaultSecret: '<secret name or id>' } */
+/** settings key `search_provider`: { provider: 'tavily' | 'serper' | 'jina' | 'searxng', vaultSecret?: '<secret name or id>', baseUrl?: '<SearXNG instance>' } */
 interface SearchConfig {
-  provider: 'tavily' | 'serper';
-  vaultSecret: string;
+  provider: 'tavily' | 'serper' | 'jina' | 'searxng';
+  /** API key secret; optional for SearXNG */
+  vaultSecret?: string;
+  /** SearXNG instance URL (required for searxng) */
+  baseUrl?: string;
 }
 
 interface SearchHit {
@@ -90,6 +93,31 @@ interface SearchHit {
 }
 
 async function search(cfg: SearchConfig, q: string, max: number, signal?: AbortSignal): Promise<SearchHit[]> {
+  if (cfg.provider === 'jina') {
+    const key = await resolveSecretRef(cfg.vaultSecret, 's.jina.ai');
+    if (!key) throw new Error('search key not found or not bound to s.jina.ai');
+    const res = await fetch(`https://s.jina.ai/?q=${encodeURIComponent(q)}`, {
+      headers: { accept: 'application/json', authorization: `Bearer ${key}`, 'x-respond-with': 'no-content' },
+      signal,
+    });
+    if (!res.ok) throw new Error(`jina HTTP ${res.status}`);
+    const j: any = await res.json();
+    return (Array.isArray(j.data) ? j.data : []).slice(0, max).map((r: any) => ({ title: r.title ?? '', url: r.url ?? '', snippet: r.description ?? r.content ?? '' }));
+  }
+  if (cfg.provider === 'searxng') {
+    if (!cfg.baseUrl) throw new Error('SearXNG URL not set');
+    const base = cfg.baseUrl.trim().replace(/\/+$/, '').replace(/\/search$/, '');
+    const host = new URL(base).hostname;
+    const key = cfg.vaultSecret ? await resolveSecretRef(cfg.vaultSecret, host) : null;
+    const res = await fetch(`${base}/search?q=${encodeURIComponent(q)}&format=json`, {
+      headers: { accept: 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      signal,
+    });
+    if (res.status === 403) throw new Error('SearXNG HTTP 403: enable the json format under search.formats in its settings.yml');
+    if (!res.ok) throw new Error(`searxng HTTP ${res.status}`);
+    const j: any = await res.json();
+    return (j.results ?? []).slice(0, max).map((r: any) => ({ title: r.title ?? '', url: r.url ?? '', snippet: r.content ?? '' }));
+  }
   if (cfg.provider === 'tavily') {
     const key = await resolveSecretRef(cfg.vaultSecret, 'api.tavily.com');
     if (!key) throw new Error('search key not found or not bound to api.tavily.com');
@@ -137,11 +165,11 @@ registerTool({
     if (!q) return { ok: false, content: 'query required', isError: true };
     const max = Math.min(Math.max(Number(input.maxResults) || 5, 1), 10);
     const cfg = await getSetting<SearchConfig>('search_provider');
-    if (!cfg?.provider || !cfg.vaultSecret) {
+    if (!cfg?.provider || (cfg.provider === 'searxng' ? !cfg.baseUrl : !cfg.vaultSecret)) {
       return {
         ok: false,
         isError: true,
-        content: 'Web search is not configured. In Settings choose a search provider (Tavily or Serper) and enter its API key.',
+        content: 'Web search is not configured. In Settings choose a search provider (Tavily, Serper, Jina or SearXNG) and enter its API key or URL.',
       };
     }
     try {

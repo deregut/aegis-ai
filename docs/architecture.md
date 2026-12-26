@@ -128,7 +128,7 @@ IPv4-mapped/NAT64/6to4), redirects are followed manually and re-checked per
 hop (credentials dropped across origins), 30 s timeout, size caps. Residual
 risk: DNS rebinding between the check and fetch's own lookup.
 
-Others: web_search (Tavily / Serper), file_list/read/search/write/edit/
+Others: web_search (Tavily / Serper / Jina / SearXNG), file_list/read/search/write/edit/
 delete (versioned, soft delete), memory_*, kb_search, skill_load/write,
 code_run (QuickJS sandbox, memory/time/stack limits; unavailable on Workers),
 image_generate, subagent, todo (per conversation), ask_user (real question

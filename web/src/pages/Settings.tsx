@@ -27,7 +27,6 @@ const PROVIDERS: Record<Kind, { value: string; label: string; baseUrl?: string }
     { value: 'gemini', label: 'generateContent API (/models/{model}:streamGenerateContent)' },
   ],
   embedding: [
-    { value: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1/embeddings' },
     { value: 'cohere', label: 'Cohere', baseUrl: 'https://api.cohere.com/v2/embed' },
     { value: 'voyage', label: 'Voyage AI', baseUrl: 'https://api.voyageai.com/v1/embeddings' },
     { value: 'jina', label: 'Jina AI', baseUrl: 'https://api.jina.ai/v1/embeddings' },
@@ -189,13 +188,18 @@ export default function SettingsPage() {
     else await api('/secrets', { method: 'POST', body: JSON.stringify({ name, value, kind: 'api_key', allowedDomains: [host] }) });
     return name;
   };
-  const SEARCH_HOSTS: Record<string, string> = { tavily: 'api.tavily.com', serper: 'google.serper.dev' };
+  const SEARCH_HOSTS: Record<string, string> = { tavily: 'api.tavily.com', serper: 'google.serper.dev', jina: 's.jina.ai' };
 
   const saveGeneral = async () => {
     setMsg('');
     try {
+      if (s.search_provider?.provider === 'searxng' && !s.search_provider.baseUrl?.trim()) throw new Error('SearXNG URL is required');
       if (searchKey.trim() && s.search_provider?.provider) {
-        s.search_provider.vaultSecret = await storeKey('search-provider-key', searchKey.trim(), SEARCH_HOSTS[s.search_provider.provider]);
+        let host = SEARCH_HOSTS[s.search_provider.provider];
+        if (s.search_provider.provider === 'searxng') {
+          try { host = new URL(s.search_provider.baseUrl).hostname; } catch { throw new Error('SearXNG URL is not a valid URL'); }
+        }
+        s.search_provider.vaultSecret = await storeKey('search-provider-key', searchKey.trim(), host);
       }
       if (imageKey.trim()) {
         let host = 'api.openai.com';
@@ -249,8 +253,13 @@ export default function SettingsPage() {
                 <option value="">disabled</option>
                 <option value="tavily">Tavily</option>
                 <option value="serper">Serper (Google)</option>
+                <option value="jina">Jina</option>
+                <option value="searxng">SearXNG (self-hosted)</option>
               </Select>
-              <Input type="password" autoComplete="off" placeholder={s.search_provider?.vaultSecret ? '••••••••  (saved, leave empty to keep)' : 'API key'} value={searchKey} onChange={(e) => setSearchKey(e.target.value)} />
+              {s.search_provider?.provider === 'searxng' && (
+                <Input placeholder="SearXNG URL, e.g. https://searx.example.com" value={s.search_provider?.baseUrl ?? ''} onChange={(e) => setS({ ...s, search_provider: { ...s.search_provider, baseUrl: e.target.value } })} />
+              )}
+              <Input type="password" autoComplete="off" placeholder={s.search_provider?.vaultSecret ? '••••••••  (saved, leave empty to keep)' : s.search_provider?.provider === 'searxng' ? 'token (optional)' : 'API key'} value={searchKey} onChange={(e) => setSearchKey(e.target.value)} />
             </div>
           </label>
           <label style={lbl}>
