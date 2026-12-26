@@ -17,6 +17,15 @@ import { logger } from '../lib/logger.js';
  * Tool-loop step ceiling per permission mode: a safety net against runaway
  * loops, not a measure of work. maxSteps from the request is clamped to it.
  */
+export interface RunLimits {
+  /** tool steps per turn, by permission mode */
+  steps?: Partial<Record<PermissionMode, number>>;
+  /** default max output tokens per reply (an agent's own setting wins) */
+  maxOutputTokens?: number;
+}
+/** Absolute ceiling for a configured step limit. */
+export const STEP_HARD_CAP = 10_000;
+
 export const MODE_MAX_STEPS: Record<PermissionMode, number> = {
   readonly: 50,
   smart: 300,
@@ -288,7 +297,11 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
     mode = input.allowEscalation ? requested : minMode(baseMode, requested);
   }
   if (input.modeCap) mode = minMode(mode, input.modeCap);
-  const maxSteps = Math.min(Math.max(Number(input.maxSteps) || MODE_MAX_STEPS[mode], 1), MODE_MAX_STEPS[mode]);
+  // Run limits from Settings (fall back to the built-in ceilings).
+  const limits = (await getSetting<RunLimits>('run_limits').catch(() => undefined)) ?? {};
+  const stepCap = Math.min(Math.max(Number(limits.steps?.[mode]) || MODE_MAX_STEPS[mode], 1), STEP_HARD_CAP);
+  const maxSteps = Math.min(Math.max(Number(input.maxSteps) || stepCap, 1), stepCap);
+  const maxOutputTokens = agent?.maxTokens ?? (Number(limits.maxOutputTokens) || undefined);
   const defaultModel = (await getSetting<string>('default_model').catch(() => undefined)) || null;
   const requestedModel = input.model || agent?.model || project?.defaultModel || null;
   let runtime: Awaited<ReturnType<typeof resolveChatRuntime>>;
@@ -365,11 +378,11 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
     logger.warn({ err: e }, 'memory recall failed');
   }
   const system = systemParts.join('\n\n');
-  const tools = await toolDefs(mode);
+  const tools = await toolDefs(mode, agent?.tools ?? null);
 
   // ── 3. history (branch-aware, auto-compressed) ───────────────────────────
   const window = input.maxContextTokens ?? (await getContextWindow(runtime.model));
-  const overhead = estimateTokens(system, JSON.stringify(tools)) + 4096; // room for the reply
+  const overhead = estimateTokens(system, JSON.stringify(tools)) + (maxOutputTokens ?? 4096); // room for the reply
   let chain: LlmMessage[];
   try {
     chain = await buildChain({
@@ -421,7 +434,7 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
         // The agent's own sampling settings go on every request it makes.
         temperature: agent?.temperature ?? undefined,
         topP: agent?.topP ?? undefined,
-        maxTokens: agent?.maxTokens ?? undefined,
+        maxTokens: maxOutputTokens,
         signal: input.signal,
       })) {
         if (ev.type === 'delta') {
@@ -492,6 +505,7 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
         conversationId,
         agentId: agent?.id ?? null,
         model: runtime.model,
+        allowedTools: agent?.tools ?? null,
         mode,
         depth: input.depth ?? 0,
         callChain: input.callChain ?? (agent ? [agent.id] : []),

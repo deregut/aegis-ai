@@ -2,6 +2,12 @@
 
 ## 1.2.0 — usability pass
 
+- Streaming survives reverse proxies (no-transform / X-Accel-Buffering headers, padding, heartbeat); turns keep running and are saved if the browser disconnects, with automatic catch-up in the UI; explicit Stop.
+- Chat window redesign: your message shows instantly, typing indicator, centred conversation, auto-growing composer, rename chats, timestamps; selectors show the project/agent defaults that apply; regenerate/edit keep the chosen agent.
+- Smart mode no longer asks for everyday work: file writes in the chat's own project (versioned), memory, code, image/sub-agent calls run directly; it asks for deleting files, HTTP requests that send data or use a secret, and MCP tools not marked read-only. New Tools page lists every tool and lets you set each to default / always run / always ask / off; agents can be limited to chosen tools.
+- Settings → Run limits: tool steps per permission mode, default max output tokens, context window per model.
+- Files: in-app preview (images, PDF, audio, video, Markdown, CSV, text/code) and .zip download of a whole space or folder.
+
 - Built-in agents (Writer, Coder, Researcher, Translator, Data Analyst, Proofreader) created on first use, restorable; every agent has temperature / top P / max output tokens that are sent on each request (verified per API format).
 - Migrations: the idempotent schema file is re-applied when it changes (checksum), so upgrades reach existing databases.
 

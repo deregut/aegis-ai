@@ -6,6 +6,7 @@ import ChatPage from './pages/Chat';
 import ProjectsPage from './pages/Projects';
 import FilesPage from './pages/Files';
 import AgentsPage from './pages/Agents';
+import ToolsPage from './pages/Tools';
 import KnPage from './pages/KnowledgeBase';
 import MemoryPage from './pages/Memory';
 import SkillsPage from './pages/Skills';
@@ -48,6 +49,7 @@ export default function App() {
         <Route path="chat/:conversationId" element={<ChatPage />} />
         <Route path="projects" element={<ProjectsPage />} />
         <Route path="agents" element={<AgentsPage />} />
+        <Route path="tools" element={<ToolsPage />} />
         <Route path="files" element={<FilesPage />} />
         <Route path="kb" element={<KnPage />} />
         <Route path="memory" element={<MemoryPage />} />

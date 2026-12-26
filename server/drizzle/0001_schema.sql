@@ -184,6 +184,7 @@ CREATE TABLE IF NOT EXISTS agents (
   top_p real,
   max_tokens integer,
   preset text,
+  tools text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -344,6 +345,7 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS temperature real;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS top_p real;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS max_tokens integer;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS preset text;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS tools text[] NOT NULL DEFAULT '{}';
 ALTER TABLE skills ADD COLUMN IF NOT EXISTS agent_ids text[] NOT NULL DEFAULT '{}';
 ALTER TABLE skills ADD COLUMN IF NOT EXISTS models text[] NOT NULL DEFAULT '{}';
 ALTER TABLE approvals ADD COLUMN IF NOT EXISTS project_id uuid;

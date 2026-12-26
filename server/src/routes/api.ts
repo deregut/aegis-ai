@@ -72,15 +72,48 @@ async function body<T extends z.ZodTypeAny>(c: Context, schemaDef: T): Promise<z
   return schemaDef.parse(raw ?? {});
 }
 
-function sse(c: Context, gen: AsyncGenerator<unknown>, abort: AbortController) {
+/** Turns in progress, by conversation, so Stop can end one explicitly. */
+const runningTurns = new Map<string, AbortController>();
+
+/**
+ * Stream a turn as Server-Sent Events.
+ * - Headers and an initial padding comment stop reverse proxies (nginx, ingress,
+ *   CDN) from buffering the stream until it ends.
+ * - A heartbeat comment every 10 s keeps idle proxies from closing the
+ *   connection during long tool calls.
+ * - If the browser disconnects (a proxy timeout, a closed tab), the turn keeps
+ *   running and is saved; it only stops on an explicit Stop.
+ */
+function sse(c: Context, gen: AsyncGenerator<unknown>, abort: AbortController, conversationId: string) {
+  c.header('Cache-Control', 'no-cache, no-transform');
+  c.header('X-Accel-Buffering', 'no');
+  runningTurns.get(conversationId)?.abort();
+  runningTurns.set(conversationId, abort);
   return streamSSE(c, async (stream) => {
-    stream.onAbort(() => abort.abort());
+    let open = true;
+    stream.onAbort(() => {
+      open = false;
+    });
+    const write = async (chunk: string) => {
+      if (!open) return;
+      try {
+        await stream.write(chunk);
+      } catch {
+        open = false;
+      }
+    };
+    const send = (ev: unknown) => write(`data: ${JSON.stringify(ev)}\n\n`);
+    await write(`:${' '.repeat(2048)}\n\n`);
+    const beat = setInterval(() => void write(':\n\n'), 10_000);
     try {
-      for await (const ev of gen) await stream.writeSSE({ data: JSON.stringify(ev) });
+      for await (const ev of gen) await send(ev);
     } catch (e) {
-      await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: (e as Error).message }) });
+      await send({ type: 'error', message: (e as Error).message });
+    } finally {
+      clearInterval(beat);
+      if (runningTurns.get(conversationId) === abort) runningTurns.delete(conversationId);
     }
-    await stream.writeSSE({ data: JSON.stringify({ type: 'stream_end' }) });
+    await send({ type: 'stream_end' });
   });
 }
 
@@ -165,7 +198,6 @@ const chatBody = z.object({
 apiRoutes.post('/chat/:id', async (c) => {
   const b = await body(c, chatBody);
   const abort = new AbortController();
-  c.req.raw.signal?.addEventListener('abort', () => abort.abort());
   const input: RunTurnInput = {
     conversationId: idParam(c),
     parentId: b.parentId ?? null,
@@ -179,7 +211,17 @@ apiRoutes.post('/chat/:id', async (c) => {
     maxContextTokens: b.maxContextTokens,
     signal: abort.signal,
   };
-  return sse(c, runTurn(input), abort);
+  return sse(c, runTurn(input), abort, input.conversationId);
+});
+
+/** Whether a turn is still running (the UI polls this after a dropped connection). */
+apiRoutes.get('/chat/:id/running', (c) => c.json({ running: runningTurns.has(idParam(c)) }));
+
+/** Stop the turn running in a conversation (the Stop button). */
+apiRoutes.post('/chat/:id/stop', async (c) => {
+  const a = runningTurns.get(idParam(c));
+  a?.abort();
+  return c.json({ ok: true, stopped: !!a });
 });
 
 /**
@@ -189,7 +231,7 @@ apiRoutes.post('/chat/:id', async (c) => {
  */
 apiRoutes.post('/conversations/:id/regenerate', async (c) => {
   const id = idParam(c);
-  const b = await body(c, z.object({ messageId: zUuidOrNull, model: z.string().max(200).optional(), mode: zMode.optional() }));
+  const b = await body(c, z.object({ messageId: zUuidOrNull, model: z.string().max(200).optional(), mode: zMode.optional(), agentId: zUuidOrNull }));
   const all = (await db.select().from(schema.messages).where(eq(schema.messages.conversationId, id))) as unknown as ChainRow[];
   if (!all.length) throw new HttpError(404, 'no messages');
   let start = b.messageId ? all.find((m) => m.id === b.messageId) : [...all].sort((a, z2) => z2.orderNum - a.orderNum)[0];
@@ -198,7 +240,6 @@ apiRoutes.post('/conversations/:id/regenerate', async (c) => {
   const userMsg = [...chain].reverse().find((m) => m.role === 'user');
   if (!userMsg) throw new HttpError(400, 'no user message to regenerate from');
   const abort = new AbortController();
-  c.req.raw.signal?.addEventListener('abort', () => abort.abort());
   return sse(
     c,
     runTurn({
@@ -207,25 +248,27 @@ apiRoutes.post('/conversations/:id/regenerate', async (c) => {
       reuseUserMessageId: userMsg.id,
       model: b.model,
       mode: b.mode,
+      agentId: b.agentId ?? null,
       allowEscalation: c.get('authVia' as never) === 'session',
       signal: abort.signal,
     }),
     abort,
+    id,
   );
 });
 
 /** Edit a user message: the edited text becomes a new sibling branch and is answered. */
 apiRoutes.post('/conversations/:id/edit', async (c) => {
   const id = idParam(c);
-  const b = await body(c, z.object({ messageId: zUuid, content: z.string().min(1).max(200_000), model: z.string().optional(), mode: zMode.optional() }));
+  const b = await body(c, z.object({ messageId: zUuid, content: z.string().min(1).max(200_000), model: z.string().optional(), mode: zMode.optional(), agentId: zUuidOrNull }));
   const [m] = await db.select().from(schema.messages).where(eq(schema.messages.id, b.messageId));
   if (!m || m.conversationId !== id || m.role !== 'user') throw new HttpError(404, 'user message not found');
   const abort = new AbortController();
-  c.req.raw.signal?.addEventListener('abort', () => abort.abort());
   return sse(
     c,
-    runTurn({ conversationId: id, parentId: m.parentId, content: b.content, model: b.model, mode: b.mode, allowEscalation: c.get('authVia' as never) === 'session', signal: abort.signal }),
+    runTurn({ conversationId: id, parentId: m.parentId, content: b.content, model: b.model, mode: b.mode, agentId: b.agentId ?? null, allowEscalation: c.get('authVia' as never) === 'session', signal: abort.signal }),
     abort,
+    id,
   );
 });
 
@@ -388,6 +431,65 @@ apiRoutes.post('/files/:id/restore', async (c) => {
   if (!row) throw new HttpError(404, 'version not found');
   return c.json(row);
 });
+/**
+ * File bytes through the app itself (same origin, session cookie), shown inline
+ * so the browser can preview images, PDFs, audio, video and text.
+ */
+apiRoutes.get('/files/:id/content', async (c) => {
+  const [f] = await db.select().from(schema.files).where(and(eq(schema.files.id, idParam(c)), isNull(schema.files.deletedAt)));
+  if (!f) throw new HttpError(404, 'file not found');
+  const { getObjectStream } = await import('../storage/storage.js');
+  const res = await getObjectStream(f.key);
+  if (!res.ok || !res.body) throw new HttpError(502, `storage answered ${res.status}`);
+  // Never render HTML/SVG from storage as a page on this origin.
+  const risky = /html|svg|xml|javascript/i.test(f.mime);
+  const type = risky ? 'text/plain; charset=utf-8' : f.mime.startsWith('text/') && !/charset/i.test(f.mime) ? `${f.mime}; charset=utf-8` : f.mime;
+  return new Response(res.body, {
+    headers: {
+      'Content-Type': type,
+      'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+      'Cache-Control': 'private, max-age=60',
+      ...(res.headers.get('content-length') ? { 'Content-Length': res.headers.get('content-length')! } : {}),
+    },
+  });
+});
+
+/** Download a whole file space (or one folder in it) as a .zip, keeping the folder structure. */
+apiRoutes.get('/files/archive', async (c) => {
+  const pid = c.req.query('projectId');
+  const projectId = pid && UUID_RE.test(pid) ? pid : null;
+  const folder = (c.req.query('path') ?? '').replace(/^\/+|\/+$/g, '');
+  const rows = await db
+    .select()
+    .from(schema.files)
+    .where(and(projectId ? eq(schema.files.projectId, projectId) : isNull(schema.files.projectId), isNull(schema.files.deletedAt)));
+  const picked = rows.filter((f) => !folder || f.path === folder || f.path.startsWith(`${folder}/`));
+  if (!picked.length) throw new HttpError(404, 'no files here');
+  const total = picked.reduce((n, f) => n + Number(f.size || 0), 0);
+  if (total > 1_000_000_000) throw new HttpError(413, 'more than 1 GB — download a smaller folder');
+  let label = 'General';
+  if (projectId) {
+    const [p] = await db.select({ name: schema.projects.name }).from(schema.projects).where(eq(schema.projects.id, projectId));
+    label = p?.name ?? 'project';
+  }
+  const { getObject } = await import('../storage/storage.js');
+  const { zipStream } = await import('../lib/zip.js');
+  const seen = new Set<string>();
+  const entries = picked.map((f) => {
+    const rel = (folder ? f.path.slice(folder.length).replace(/^\//, '') : f.path) || '';
+    let name = rel ? `${rel}/${f.name}` : f.name;
+    for (let n = 2; seen.has(name); n++) name = rel ? `${rel}/${n}-${f.name}` : `${n}-${f.name}`;
+    seen.add(name);
+    return { name, modified: new Date(f.createdAt), data: async () => (await getObject(f.key, 200_000_000)).body };
+  });
+  const zipName = `${label}${folder ? `-${folder.replace(/\//g, '-')}` : ''}.zip`;
+  return new Response(zipStream(entries), {
+    headers: { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}` },
+  });
+});
+
 apiRoutes.get('/files/:id/download', async (c) => {
   const id = idParam(c);
   const [f] = await db.select().from(schema.files).where(eq(schema.files.id, id));
@@ -716,7 +818,36 @@ const agentFields = z.object({
   temperature: z.number().min(0).max(2).nullable().optional(),
   topP: z.number().gt(0).max(1).nullable().optional(),
   maxTokens: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  tools: z.array(z.string().min(1).max(100)).max(500).optional(),
 });
+/** Every tool the assistant can use, with how smart mode treats it and the owner's override. */
+apiRoutes.get('/tools', async (c) => {
+  const { allTools, toolPolicies, defaultSmartBehaviour, isReadonlyTool } = await import('../tools/registry.js');
+  const policy = await toolPolicies();
+  const list = (await allTools()).map((t) => ({
+    name: t.name,
+    description: t.description,
+    source: t.name.startsWith('mcp__') ? 'mcp' : 'builtin',
+    readonly: isReadonlyTool(t),
+    smart: defaultSmartBehaviour(t),
+    policy: policy[t.name] ?? 'default',
+  }));
+  return c.json(list.sort((a, b) => a.source.localeCompare(b.source) || a.name.localeCompare(b.name)));
+});
+apiRoutes.put('/tools/policy', async (c) => {
+  const b = await body(c, z.record(z.string().min(1).max(100), z.enum(['default', 'auto', 'ask', 'off'])));
+  const { getSetting, setSetting } = await import('../settings/store.js');
+  const cur = ((await getSetting<Record<string, string>>('tool_policy').catch(() => undefined)) ?? {}) as Record<string, string>;
+  for (const [k, v] of Object.entries(b)) {
+    if (v === 'default') delete cur[k];
+    else cur[k] = v;
+  }
+  await setSetting('tool_policy', cur);
+  const { clearToolPolicyCache } = await import('../tools/registry.js');
+  clearToolPolicyCache();
+  return c.json(cur);
+});
+
 apiRoutes.post('/agents/restore-builtins', async (c) => {
   const { restoreBuiltinAgents } = await import('../console/presets.js');
   return c.json({ added: await restoreBuiltinAgents() });

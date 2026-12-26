@@ -6,6 +6,8 @@ import { logger } from '../lib/logger.js';
 export interface ToolContext {
   projectId?: string | null;
   agentId?: string | null;
+  /** the agent's tool list (empty/undefined = every tool) */
+  allowedTools?: string[] | null;
   /** model of the current turn (skills can be limited to models) */
   model?: string | null;
   conversationId?: string | null;
@@ -40,6 +42,8 @@ export interface Tool {
   permission: 'safe' | 'project' | 'dangerous' | 'readonly';
   /** True if the tool is a pure read (no state change, no side effects). */
   readonly?: boolean;
+  /** Smart mode: decide per call whether this call needs approval (overrides the tier default). */
+  askWhen?: (input: Record<string, unknown>) => boolean;
   run(input: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult>;
 }
 
@@ -77,11 +81,51 @@ export async function getTool(name: string): Promise<Tool | undefined> {
   return tools.get(name) ?? (await dynamicTools()).find((t) => t.name === name);
 }
 
-/** Tools offered to the model in a given mode (readonly runs only see read-only tools). */
-export async function toolDefs(mode: PermissionMode = 'smart'): Promise<LlmToolDef[]> {
-  const all = [...tools.values(), ...(await dynamicTools())];
-  return all
-    .filter((t) => mode !== 'readonly' || isReadonlyTool(t))
+export type ToolPolicy = 'auto' | 'ask' | 'off';
+
+/** Owner overrides per tool (Settings → Tools), cached briefly. */
+let policyCache: { at: number; map: Record<string, ToolPolicy> } | null = null;
+export async function toolPolicies(): Promise<Record<string, ToolPolicy>> {
+  if (policyCache && Date.now() - policyCache.at < 5000) return policyCache.map;
+  const { getSetting } = await import('../settings/store.js');
+  const map = ((await getSetting<Record<string, ToolPolicy>>('tool_policy').catch(() => undefined)) ?? {}) as Record<string, ToolPolicy>;
+  policyCache = { at: Date.now(), map };
+  return map;
+}
+export function clearToolPolicyCache() {
+  policyCache = null;
+}
+
+/** Default smart-mode behaviour of a tool, before owner overrides. */
+export function defaultSmartBehaviour(t: Tool): 'auto' | 'ask' | 'depends' {
+  if (t.askWhen) return 'depends';
+  return t.permission === 'dangerous' ? 'ask' : 'auto';
+}
+
+/** Whether this call needs the owner's approval. */
+export function needsApproval(t: Tool, input: Record<string, unknown>, mode: PermissionMode, policy?: ToolPolicy): boolean {
+  if (mode === 'root') return false;
+  if (policy === 'ask') return true;
+  if (policy === 'auto') return false;
+  return t.askWhen ? t.askWhen(input) : t.permission === 'dangerous';
+}
+
+export async function allTools(): Promise<Tool[]> {
+  return [...tools.values(), ...(await dynamicTools())];
+}
+
+/** Whether a tool is usable here: not switched off, inside the agent's tool list, allowed by the mode. */
+export function toolUsable(t: Tool, mode: PermissionMode, policy: ToolPolicy | undefined, agentTools?: string[] | null): boolean {
+  if (policy === 'off') return false;
+  if (agentTools?.length && !agentTools.includes(t.name)) return false;
+  return mode !== 'readonly' || isReadonlyTool(t);
+}
+
+/** Tools offered to the model (readonly runs only see read-only tools; agents may have a tool list). */
+export async function toolDefs(mode: PermissionMode = 'smart', agentTools?: string[] | null): Promise<LlmToolDef[]> {
+  const policy = await toolPolicies();
+  return (await allTools())
+    .filter((t) => toolUsable(t, mode, policy[t.name], agentTools))
     .map((t) => ({ name: t.name, description: t.description, parameters: t.schema }));
 }
 
@@ -115,6 +159,11 @@ export async function executeTool(
   if (!tool) return { ok: false, content: `Unknown tool: ${name}`, isError: true };
   const runCtx: ToolContext = { ...ctx, mode };
 
+  const policy = (await toolPolicies())[name];
+  if (policy === 'off') return { ok: false, content: `Tool ${name} is switched off by the owner.`, isError: true };
+  if (ctx.allowedTools?.length && !ctx.allowedTools.includes(name)) {
+    return { ok: false, content: `Tool ${name} is not in this agent's tool list.`, isError: true };
+  }
   if (mode === 'readonly' && !isReadonlyTool(tool)) {
     return {
       ok: false,
@@ -122,9 +171,9 @@ export async function executeTool(
       isError: true,
     };
   }
-  if (mode === 'root' || tool.permission !== 'dangerous') return runSafely(tool, input, runCtx);
+  if (!needsApproval(tool, input, mode, policy)) return runSafely(tool, input, runCtx);
 
-  // smart + dangerous → approval inbox
+  // smart + risky call → approval inbox
   const approvalId = await createApproval({
     tool: name,
     input,

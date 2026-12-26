@@ -252,6 +252,8 @@ export const agents = pgTable('agents', {
   maxTokens: integer('max_tokens'),
   /** id of the built-in preset this agent was created from, if any */
   preset: text('preset'),
+  /** tools this agent may use; empty = every tool */
+  tools: text('tools').array().notNull().default(sql`'{}'::text[]`),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

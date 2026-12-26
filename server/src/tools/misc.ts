@@ -28,6 +28,11 @@ registerTool({
     required: ['url'],
   },
   permission: 'dangerous',
+  // Reading a public page is harmless; anything that sends data or uses a vault secret asks first.
+  askWhen: (input) => {
+    const method = String(input.method ?? 'GET').toUpperCase();
+    return !(method === 'GET' || method === 'HEAD') || /\{\{\s*secret:/i.test(JSON.stringify(input.headers ?? {}));
+  },
   async run(input, ctx) {
     const method = String(input.method ?? 'GET').toUpperCase();
     if (!METHODS.has(method)) return { ok: false, content: `Unsupported method ${method}`, isError: true };
@@ -85,7 +90,7 @@ registerTool({
     properties: { prompt: { type: 'string' }, size: { type: 'string', enum: ['1024x1024', '1024x1536', '1536x1024'] } },
     required: ['prompt'],
   },
-  permission: 'dangerous', // costs money
+  permission: 'safe', // costs money; bounded by the spend caps in Usage
   async run(input, ctx) {
     await assertWithinBudget();
     const cfg = (await getSetting<{ baseUrl?: string; model?: string; vaultSecret?: string }>('image_provider')) ?? {};
@@ -128,7 +133,7 @@ registerTool({
     properties: { task: { type: 'string' }, model: { type: 'string', description: 'optional model id; defaults to the configured default' } },
     required: ['task'],
   },
-  permission: 'dangerous', // costs money
+  permission: 'safe', // costs money; bounded by the spend caps in Usage
   async run(input, ctx) {
     const task = String(input.task ?? '').trim();
     if (!task) return { ok: false, content: 'task required', isError: true };

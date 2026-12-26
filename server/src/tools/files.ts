@@ -93,7 +93,7 @@ registerTool({
     properties: { path: { type: 'string', description: 'file path, e.g. "docs/summary.md"' }, content: { type: 'string' } },
     required: ['path', 'content'],
   },
-  permission: 'dangerous',
+  permission: 'project', // versioned and confined to the chat's own file space,
   async run(input, ctx) {
     const content = String(input.content ?? '');
     if (content.length > 5_000_000) return { ok: false, content: 'content too large (5MB max)', isError: true };
@@ -115,7 +115,7 @@ registerTool({
     },
     required: ['path', 'old_text', 'new_text'],
   },
-  permission: 'dangerous',
+  permission: 'project', // versioned and confined to the chat's own file space,
   async run(input, ctx) {
     const { path, name } = splitFilePath(String(input.path ?? ''));
     const row = await findFile(ctx.projectId ?? null, path, name);

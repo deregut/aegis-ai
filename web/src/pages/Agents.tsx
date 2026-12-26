@@ -3,19 +3,21 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { Button, Card, Empty, Input, PageHeader, Select, Textarea } from '../components/ui';
 import { ModelSelect } from '../components/ModelSelect';
+import { useTools } from './Tools';
 
-interface Agent { id: string; name: string; instructions: string; model?: string | null; permissionMode: string; enabled: boolean; projectId?: string | null; temperature?: number | null; topP?: number | null; maxTokens?: number | null; preset?: string | null }
+interface Agent { id: string; name: string; instructions: string; model?: string | null; permissionMode: string; enabled: boolean; projectId?: string | null; temperature?: number | null; topP?: number | null; maxTokens?: number | null; preset?: string | null; tools?: string[] }
 interface Project { id: string; name: string }
-const blank = { name: '', instructions: '', model: '', permissionMode: 'smart', projectId: '', temperature: '', topP: '', maxTokens: '' };
+const blank = { name: '', instructions: '', model: '', permissionMode: 'smart', projectId: '', temperature: '', topP: '', maxTokens: '', tools: [] as string[] };
 const num = (v: string) => (v.trim() === '' ? null : Number(v));
 const MODES: Record<string, string> = {
   readonly: 'Read-only — can look things up, never changes anything',
-  smart: 'Smart — asks you before risky actions',
+  smart: 'Smart — does everyday work itself, asks before risky actions',
   root: 'Full access — runs everything without asking',
 };
 
 export default function AgentsPage() {
   const nav = useNavigate();
+  const { tools } = useTools();
   const [list, setList] = useState<Agent[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [editing, setEditing] = useState<string | null>(null); // agent id, 'new', or null
@@ -33,7 +35,7 @@ export default function AgentsPage() {
     setEditing(a ? a.id : 'new');
     setForm(
       a
-        ? { name: a.name, instructions: a.instructions, model: a.model ?? '', permissionMode: a.permissionMode, projectId: a.projectId ?? '', temperature: a.temperature?.toString() ?? '', topP: a.topP?.toString() ?? '', maxTokens: a.maxTokens?.toString() ?? '' }
+        ? { name: a.name, instructions: a.instructions, model: a.model ?? '', permissionMode: a.permissionMode, projectId: a.projectId ?? '', temperature: a.temperature?.toString() ?? '', topP: a.topP?.toString() ?? '', maxTokens: a.maxTokens?.toString() ?? '', tools: a.tools ?? [] }
         : blank,
     );
   };
@@ -43,7 +45,7 @@ export default function AgentsPage() {
     if (temperature !== null && !(temperature >= 0 && temperature <= 2)) return setErr('Temperature must be between 0 and 2.');
     if (topP !== null && !(topP > 0 && topP <= 1)) return setErr('Top P must be above 0 and at most 1.');
     if (maxTokens !== null && !(Number.isInteger(maxTokens) && maxTokens >= 1)) return setErr('Max output tokens must be a whole number.');
-    const body = { name: form.name.trim(), instructions: form.instructions, model: form.model || null, permissionMode: form.permissionMode, projectId: form.projectId || null, temperature, topP, maxTokens };
+    const body = { name: form.name.trim(), instructions: form.instructions, model: form.model || null, permissionMode: form.permissionMode, projectId: form.projectId || null, temperature, topP, maxTokens, tools: form.tools };
     try {
       if (editing === 'new') await api('/agents', { method: 'POST', body: JSON.stringify(body) });
       else await api(`/agents/${editing}`, { method: 'PATCH', body: JSON.stringify(body) });
@@ -88,6 +90,23 @@ export default function AgentsPage() {
         </div>
         <div style={{ fontSize: 12, color: '#6b7280', marginTop: -4 }}>
           Lower temperature = precise and repeatable (code, data, translation); higher = more varied wording (creative writing). Sent with every request this agent makes. OpenAI's own reasoning models (o-series, GPT-5) ignore sampling settings; on the Messages API temperature is capped at 1 and Top P is only used when temperature is empty.
+        </div>
+        <div style={lbl}>
+          <span>
+            Tools{' '}
+            <span style={{ color: '#6b7280' }}>
+              {form.tools.length ? `${form.tools.length} selected — the agent can only use these` : 'all tools (tick some to limit the agent to them)'}
+            </span>
+          </span>
+          <div style={{ border: '1px solid #1f2937', borderRadius: 8, padding: 10, maxHeight: 220, overflowY: 'auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: 4 }}>
+            {tools.map((t) => (
+              <label key={t.name} title={t.description} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13, color: t.policy === 'off' ? '#6b7280' : '#cbd5e1', fontFamily: 'ui-monospace, monospace' }}>
+                <input type="checkbox" checked={form.tools.includes(t.name)} onChange={() => setForm({ ...form, tools: form.tools.includes(t.name) ? form.tools.filter((x) => x !== t.name) : [...form.tools, t.name] })} />
+                {t.name}
+                {t.policy === 'off' ? ' (off)' : ''}
+              </label>
+            ))}
+          </div>
         </div>
         <label style={lbl}>
           Permissions
@@ -141,6 +160,7 @@ export default function AgentsPage() {
             {MODES[a.permissionMode]?.split(' —')[0] ?? a.permissionMode} · {a.model || 'default model'} · temperature {a.temperature ?? 'default'}
             {a.topP != null ? ` · top P ${a.topP}` : ''}
             {a.maxTokens != null ? ` · max ${a.maxTokens} tokens` : ''}
+            {` · ${a.tools?.length ? `tools: ${a.tools.join(', ')}` : `all ${tools.length || ''} tools`.replace('  ', ' ')}`}
             {a.projectId ? ` · ${projects.find((p) => p.id === a.projectId)?.name ?? 'project'}` : ''}
           </div>
         </Card>

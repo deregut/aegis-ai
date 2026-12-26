@@ -17,6 +17,7 @@ const catalog: Record<string, Record<string, string>> = {
     'nav.kb': 'Knowledge Base',
     'nav.memory': 'Memory',
     'nav.skills': 'Skills',
+    'nav.tools': 'Tools',
     'nav.mcp': 'MCP',
     'nav.console': 'Tasks & Group chats',
     'nav.schedules': 'Schedules',

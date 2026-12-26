@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
 import { Button, Card, Input, PageHeader, Select } from '../components/ui';
+import RunLimits from '../components/RunLimits';
 import { ChatProviders, SingleService, allChatModels, type ChatProviderRow } from './ProviderSettings';
 
 interface Secret { id: string; name: string; allowedDomains: string[] }
@@ -83,6 +84,8 @@ export default function SettingsPage() {
       <ChatProviders onChanged={setChatList} />
       <SingleService kind="embedding" />
       <SingleService kind="rerank" />
+
+      <RunLimits models={modelChoices} />
 
       <Card title="General" actions={<Button onClick={saveGeneral}>{t('common.save')}</Button>}>
         <div style={{ display: 'grid', gap: 10, maxWidth: 720 }}>

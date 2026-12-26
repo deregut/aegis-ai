@@ -205,8 +205,10 @@ async function remoteTools(): Promise<Tool[]> {
           name,
           description: `[MCP ${server.name}] ${t.description ?? t.name}`.slice(0, 1000),
           schema: (t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : { type: 'object', properties: {} }) as Record<string, unknown>,
-          // Annotations are hints from the remote server, not guarantees: always gate.
+          // Annotations are hints from the remote server: a tool it marks read-only
+          // runs without asking in smart mode; everything else asks.
           permission: 'dangerous',
+          askWhen: () => !(t.annotations?.readOnlyHint === true),
           async run(input, ctx) {
             const r = await mcpCallTool(server, t.name, input, ctx.signal);
             return { ok: !r.isError, content: r.content, isError: r.isError };

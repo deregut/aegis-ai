@@ -5,7 +5,7 @@ import { useMobile, usePersistedFlag } from './useMobile';
 
 const NAV: { group: string; items: [string, string][] }[] = [
   { group: 'Workspace', items: [['chat', 'nav.chat'], ['projects', 'nav.projects'], ['agents', 'nav.agents'], ['files', 'nav.files'], ['kb', 'nav.kb'], ['memory', 'nav.memory']] },
-  { group: 'Automation', items: [['console', 'nav.console'], ['schedules', 'nav.schedules'], ['skills', 'nav.skills'], ['mcp', 'nav.mcp']] },
+  { group: 'Automation', items: [['console', 'nav.console'], ['schedules', 'nav.schedules'], ['tools', 'nav.tools'], ['skills', 'nav.skills'], ['mcp', 'nav.mcp']] },
   { group: 'System', items: [['settings', 'nav.settings'], ['vault', 'nav.vault'], ['usage', 'nav.usage'], ['panel', 'nav.panel'], ['backup', 'nav.backup']] },
 ];
 

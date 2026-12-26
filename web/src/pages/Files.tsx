@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { api, uploadFile } from '../api/client';
+import { api, apiDownload, uploadFile } from '../api/client';
+import FilePreview from '../components/FilePreview';
 import { Button, Card, Empty, PageHeader, Select } from '../components/ui';
 
 interface F { id: string; name: string; path: string; mime?: string | null; size: number; version: number; createdAt?: string }
@@ -20,6 +21,8 @@ export default function FilesPage() {
   const [uploading, setUploading] = useState(false);
   const [err, setErr] = useState('');
   const [versions, setVersions] = useState<{ file: F; list: V[] } | null>(null);
+  const [preview, setPreview] = useState<F | null>(null);
+  const zip = (path = '') => apiDownload(`/files/archive?${new URLSearchParams({ ...(space ? { projectId: space } : {}), ...(path ? { path } : {}) })}`);
 
   const q = space ? `?projectId=${space}` : '';
   const load = () => {
@@ -137,6 +140,7 @@ export default function FilesPage() {
           {projects.map((p) => <option key={p.id} value={p.id}>Project: {p.name}</option>)}
         </Select>
         <Button variant="ghost" onClick={newFolder}>New folder</Button>
+        <Button variant="ghost" onClick={() => zip(cwd)} disabled={!files.length}>{cwd ? 'Download folder (.zip)' : 'Download all (.zip)'}</Button>
         <label style={{ cursor: uploading ? 'wait' : 'pointer' }}>
           <span style={{ display: 'inline-block', background: '#3730a3', borderRadius: 8, padding: '8px 16px', fontSize: 14, color: '#fff' }}>{uploading ? 'Uploading…' : 'Upload files'}</span>
           <input type="file" multiple hidden onChange={upload} disabled={uploading} />
@@ -153,6 +157,7 @@ export default function FilesPage() {
         ))}
       </div>
       {err && <div style={{ color: '#f87171', marginBottom: 8, fontSize: 13 }}>{err}</div>}
+      {preview && <FilePreview file={preview} onClose={() => setPreview(null)} onDownload={() => download(preview)} />}
 
       {versions && (
         <Card title={`Versions of ${versions.file.name}`} actions={<Button variant="ghost" onClick={() => setVersions(null)}>Close</Button>}>
@@ -179,15 +184,17 @@ export default function FilesPage() {
           {subfolders.map((name, i) => (
             <div key={`d-${name}`} style={{ ...row, borderTop: i === 0 && !cwd ? 0 : row.borderTop }}>
               <span style={{ flex: 1, cursor: 'pointer' }} onClick={() => setCwd(join(name))}>📁 {name}</span>
+              <Button variant="ghost" onClick={() => zip(join(name))}>Zip</Button>
               {folderRow(name) && <Button variant="ghost" onClick={() => renameFolder(name)}>Rename</Button>}
               {folderRow(name) && <Button variant="danger" onClick={() => deleteFolder(name)}>Delete</Button>}
             </div>
           ))}
           {here.map((f, i) => (
-            <div key={f.id} style={{ ...row, borderTop: i === 0 && !subfolders.length && !cwd ? 0 : row.borderTop }}>
-              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>📄 {f.name}</span>
+            <div key={f.id} style={{ ...row, flexWrap: 'wrap', borderTop: i === 0 && !subfolders.length && !cwd ? 0 : row.borderTop }}>
+              <span onClick={() => setPreview(f)} title="Preview" style={{ flex: '1 1 200px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer', color: '#e5e7eb' }}>📄 {f.name}</span>
               <span style={{ fontSize: 12, color: '#6b7280', width: 80, textAlign: 'right' }}>{fmtSize(f.size)}</span>
               <span style={{ fontSize: 12, color: '#6b7280', width: 36 }}>v{f.version}</span>
+              <Button variant="ghost" onClick={() => setPreview(f)}>Preview</Button>
               <Button variant="ghost" onClick={() => download(f)}>Download</Button>
               <Button variant="ghost" onClick={() => showVersions(f)}>Versions</Button>
               <Button variant="danger" onClick={async () => { if (confirm(`Delete "${f.name}"?`)) { await api(`/files/${f.id}`, { method: 'DELETE' }); load(); } }}>Delete</Button>

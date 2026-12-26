@@ -126,7 +126,7 @@ registerTool({
     },
     required: ['name', 'content'],
   },
-  permission: 'dangerous',
+  permission: 'safe', // the owner sees and can edit every skill on the Skills page
   async run(input) {
     try {
       const files = input.files === undefined ? undefined : validateSkillFiles(input.files);
