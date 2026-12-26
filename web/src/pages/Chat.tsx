@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom';
-import { api, apiDownload, apiUrl, readEvents } from '../api/client';
+import { api, apiDownload, apiUrl, readEvents, uploadFile } from '../api/client';
+import FilePreview from '../components/FilePreview';
 import { t } from '../i18n';
 import { Button, Select, Textarea } from '../components/ui';
 import { useMobile, usePersistedFlag } from '../components/useMobile';
@@ -20,7 +21,10 @@ interface Msg {
   toolCallId?: string | null;
   toolName?: string | null;
   orderNum: number;
+  attachments?: Att[] | null;
 }
+interface Att { fileId: string; name: string; mime: string; size: number; path?: string }
+interface Pending { key: string; name: string; mime: string; size: number; fileId?: string; error?: string }
 interface Project { id: string; name: string; defaultModel?: string | null; permissionMode?: string }
 interface Agent { id: string; name: string; enabled?: boolean; model?: string | null; permissionMode?: string }
 
@@ -71,6 +75,12 @@ export default function ChatPage() {
   const listOpen = mobile ? mobileList : deskList;
   const setListOpen = (v: boolean) => (mobile ? setMobileList(v) : setDeskList(v));
   const [optsOpen, setOptsOpen] = useState(false);
+  const [pending, setPending] = useState<Pending[]>([]);
+  const [q, setQ] = useState('');
+  const [hits, setHits] = useState<Conv[] | null>(null);
+  const [preview, setPreview] = useState<Att | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const sel: React.CSSProperties = mobile ? { flex: '1 1 100%' } : { width: 220 };
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [search] = useSearchParams();
@@ -199,7 +209,7 @@ export default function ChatPage() {
       await readEvents(res, (ev) => {
         switch (ev.type) {
           case 'user_message':
-            setAll((p) => [...p.filter((m) => !m.id.startsWith('tmp-')), { id: ev.id, parentId: ev.parentId ?? null, role: 'user', content: ev.content, orderNum: Number.MAX_SAFE_INTEGER - 3 }]);
+            setAll((p) => [...p.filter((m) => !m.id.startsWith('tmp-')), { id: ev.id, parentId: ev.parentId ?? null, role: 'user', content: ev.content, attachments: ev.attachments ?? null, orderNum: Number.MAX_SAFE_INTEGER - 3 }]);
             setLeaf(ev.id);
             break;
           case 'assistant_start':
@@ -259,6 +269,22 @@ export default function ChatPage() {
     }
   };
 
+  /** Upload chosen/pasted/dropped files into this chat's file space (folder "attachments"). */
+  const attach = async (list: FileList | File[]) => {
+    const spaceId = (routeId ? convos.find((c) => c.id === routeId)?.projectId : newProjectId) || null;
+    for (const file of Array.from(list).slice(0, 10)) {
+      const key = `${Date.now()}-${Math.random()}`;
+      setPending((p) => [...p, { key, name: file.name || 'pasted-image.png', mime: file.type || 'application/octet-stream', size: file.size }]);
+      try {
+        const named = file.name ? file : new File([file], `pasted-${Date.now()}.png`, { type: file.type || 'image/png' });
+        const row = await uploadFile(named, { projectId: spaceId, path: 'attachments' });
+        setPending((p) => p.map((x) => (x.key === key ? { ...x, name: named.name, fileId: (row as any).id } : x)));
+      } catch (e: any) {
+        setPending((p) => p.map((x) => (x.key === key ? { ...x, error: e.message ?? String(e) } : x)));
+      }
+    }
+  };
+
   const stop = async () => {
     stoppedRef.current = true;
     const id = routeId ?? freshConvRef.current;
@@ -282,15 +308,18 @@ export default function ChatPage() {
 
   const send = async () => {
     const text = input.trim();
-    if (!text || streaming) return;
+    const ready = pending.filter((p) => p.fileId);
+    if ((!text && !ready.length) || streaming || pending.some((p) => !p.fileId && !p.error)) return;
     try {
       const convId = await ensureConversation();
       setInput('');
+      setPending([]);
+      const atts: Att[] = ready.map((p) => ({ fileId: p.fileId!, name: p.name, mime: p.mime, size: p.size }));
       const parentId = leaf && !leaf.startsWith('tmp-') ? leaf : null;
       const tmpId = `tmp-${Date.now()}`;
-      setAll((p) => [...p, { id: tmpId, parentId, role: 'user', content: text, orderNum: Number.MAX_SAFE_INTEGER - 4 }]);
+      setAll((p) => [...p, { id: tmpId, parentId, role: 'user', content: text, attachments: atts, orderNum: Number.MAX_SAFE_INTEGER - 4 }]);
       setLeaf(tmpId); // show the message right away, before the server answers
-      await stream(convId, `/chat/${convId}`, { content: text, parentId, ...options() });
+      await stream(convId, `/chat/${convId}`, { content: text, parentId, ...(atts.length ? { attachments: atts.map((a) => a.fileId) } : {}), ...options() });
     } catch (e: any) {
       setError(String(e?.message ?? e));
     }
@@ -319,6 +348,19 @@ export default function ChatPage() {
   const pick = (path: string) => {
     nav(path);
     if (mobile) setListOpen(false);
+  };
+
+  // search titles and message text (server-side), debounced
+  useEffect(() => {
+    if (!q.trim()) { setHits(null); return; }
+    const tm = setTimeout(() => api<Conv[]>(`/conversations?q=${encodeURIComponent(q.trim())}`).then(setHits).catch(() => setHits([])), 250);
+    return () => clearTimeout(tm);
+  }, [q]);
+  const shown = hits ?? convos;
+  const moveTo = async (projectId: string) => {
+    if (!routeId) return;
+    await api(`/conversations/${routeId}`, { method: 'PATCH', body: JSON.stringify({ projectId: projectId || null }) });
+    refreshConvos();
   };
 
   const current = convos.find((c) => c.id === routeId);
@@ -359,8 +401,9 @@ export default function ChatPage() {
             <Button onClick={() => pick('/chat')} style={{ flex: 1 }}>+ {t('chat.newConversation')}</Button>
             <button onClick={() => setListOpen(false)} style={iconBtn} title="Hide chats" aria-label="Hide chats">{mobile ? '✕' : '«'}</button>
           </div>
-          {!convos.length && <div style={{ fontSize: 13, color: '#6b7280', padding: '4px 10px' }}>Your chats will appear here.</div>}
-          {convos.map((c) => (
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search chats…" style={{ width: '100%', boxSizing: 'border-box', background: '#111827', border: '1px solid #1f2937', borderRadius: 8, color: '#e5e7eb', padding: '7px 10px', fontSize: 13, marginBottom: 8, outline: 'none' }} />
+          {!shown.length && <div style={{ fontSize: 13, color: '#6b7280', padding: '4px 10px' }}>{q ? 'No chats match.' : 'Your chats will appear here.'}</div>}
+          {shown.map((c) => (
             <div
               key={c.id}
               className="conv-item"
@@ -423,6 +466,12 @@ export default function ChatPage() {
               <option value="smart">Smart (approve risky tools)</option>
               <option value="root">Full access (no approvals)</option>
             </Select>
+            {routeId && (
+              <Select value={current?.projectId ?? ''} onChange={(e) => moveTo(e.target.value)} style={sel} title="Move this chat to a project">
+                <option value="">Chat in: General</option>
+                {projects.map((p) => <option key={p.id} value={p.id}>Chat in: {p.name}</option>)}
+              </Select>
+            )}
             {routeId && mobile && <Button variant="ghost" onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)}>{t('chat.exportMarkdown')}</Button>}
           </div>
         )}
@@ -451,6 +500,7 @@ export default function ChatPage() {
                   key={m.id}
                   m={m}
                   continued={m.role === 'assistant' && visible[idx - 1]?.role === 'assistant'}
+                  onOpenAttachment={setPreview}
                   toolResults={toolResults}
                   toolState={toolState}
                   siblings={{ index: sibs.findIndex((s) => s.id === m.id), count: sibs.length }}
@@ -476,13 +526,35 @@ export default function ChatPage() {
         </div>
 
         {/* composer */}
-        <div style={{ maxWidth: 820, width: '100%', margin: '0 auto', paddingTop: 8 }}>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', background: '#111827', border: '1px solid #1f2937', borderRadius: 14, padding: 8 }}>
+        <div
+          style={{ maxWidth: 820, width: '100%', margin: '0 auto', paddingTop: 8 }}
+          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => { e.preventDefault(); setDragOver(false); if (e.dataTransfer.files.length) attach(e.dataTransfer.files); }}
+        >
+          {pending.length > 0 && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+              {pending.map((p) => (
+                <span key={p.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, background: '#1f2937', border: `1px solid ${p.error ? '#7f1d1d' : '#334155'}`, borderRadius: 8, padding: '4px 8px', color: p.error ? '#fca5a5' : '#cbd5e1', maxWidth: 260 }}>
+                  {p.fileId && p.mime.startsWith('image/') ? <img src={apiUrl(`/files/${p.fileId}/content`)} alt="" style={{ width: 22, height: 22, objectFit: 'cover', borderRadius: 4 }} /> : <span>{p.error ? '⚠' : p.fileId ? '📄' : '…'}</span>}
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={p.error}>{p.error ? `${p.name}: ${p.error}` : p.name}</span>
+                  <button onClick={() => setPending((x) => x.filter((y) => y.key !== p.key))} style={smallBtn} title="Remove">✕</button>
+                </span>
+              ))}
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', background: '#111827', border: `1px solid ${dragOver ? '#6366f1' : '#1f2937'}`, borderRadius: 14, padding: 8 }}>
+            <input ref={fileInputRef} type="file" multiple hidden onChange={(e) => { if (e.target.files?.length) attach(e.target.files); e.target.value = ''; }} />
+            <button onClick={() => fileInputRef.current?.click()} title="Attach files or images" aria-label="Attach files" style={{ ...iconBtn, border: 'none', fontSize: 18, padding: '6px 8px' }}>📎</button>
             <textarea
               ref={inputRef}
               value={input}
               rows={1}
               onChange={(e) => setInput(e.target.value)}
+              onPaste={(e) => {
+                const imgs = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
+                if (imgs.length) { e.preventDefault(); attach(imgs); }
+              }}
               placeholder={t('chat.placeholder')}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !mobile) {
@@ -495,11 +567,12 @@ export default function ChatPage() {
             {streaming ? (
               <Button variant="danger" onClick={stop}>{t('chat.stop')}</Button>
             ) : (
-              <Button onClick={send} disabled={!input.trim()}>{t('chat.send')}</Button>
+              <Button onClick={send} disabled={(!input.trim() && !pending.some((p) => p.fileId)) || pending.some((p) => !p.fileId && !p.error)}>{t('chat.send')}</Button>
             )}
           </div>
-          {!mobile && <div style={{ fontSize: 11, color: '#475569', textAlign: 'center', padding: '6px 0 2px' }}>Enter to send · Shift+Enter for a new line</div>}
+          {!mobile && <div style={{ fontSize: 11, color: '#475569', textAlign: 'center', padding: '6px 0 2px' }}>Enter to send · Shift+Enter for a new line · paste or drop images and files to attach</div>}
         </div>
+        {preview && <FilePreview file={{ id: preview.fileId, name: preview.name, mime: preview.mime, size: preview.size }} onClose={() => setPreview(null)} onDownload={async () => { const { url } = await api<{ url: string }>(`/files/${preview.fileId}/download`); window.open(url, '_blank', 'noopener'); }} />}
       </div>
     </div>
   );
@@ -521,6 +594,7 @@ function MessageRow(props: {
   label?: string;
   /** follows another assistant step of the same answer: no avatar/name */
   continued?: boolean;
+  onOpenAttachment?: (a: Att) => void;
   toolResults: Map<string, Msg>;
   toolState: Record<string, ToolCallState['status']>;
   siblings: { index: number; count: number };
@@ -554,7 +628,20 @@ function MessageRow(props: {
             </div>
           </div>
         ) : (
-          <div style={{ background: '#312e81', color: '#eef2ff', borderRadius: '16px 16px 4px 16px', padding: '10px 14px', maxWidth: '85%', fontSize: 15, lineHeight: 1.55, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{m.content}</div>
+          <>
+          {!!m.attachments?.length && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center', marginBottom: 6, maxWidth: '85%' }}>
+              {m.attachments.map((a) =>
+                a.mime.startsWith('image/') ? (
+                  <img key={a.fileId} src={apiUrl(`/files/${a.fileId}/content`)} alt={a.name} onClick={() => props.onOpenAttachment?.(a)} style={{ width: 120, height: 90, objectFit: 'cover', borderRadius: 10, cursor: 'pointer', border: '1px solid #334155' }} />
+                ) : (
+                  <span key={a.fileId} onClick={() => props.onOpenAttachment?.(a)} style={{ cursor: 'pointer', fontSize: 12, background: '#1f2937', border: '1px solid #334155', borderRadius: 8, padding: '6px 10px', color: '#cbd5e1' }}>📄 {a.name}</span>
+                ),
+              )}
+            </div>
+          )}
+          {m.content && m.content !== '(see attachments)' && <div style={{ background: '#312e81', color: '#eef2ff', borderRadius: '16px 16px 4px 16px', padding: '10px 14px', maxWidth: '85%', fontSize: 15, lineHeight: 1.55, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{m.content}</div>}
+          </>
         )}
         <div className="msg-actions" style={{ display: 'flex', gap: 10, marginTop: 4 }}>
           {switcher}

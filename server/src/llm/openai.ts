@@ -16,6 +16,12 @@ function toOpenAi(messages: LlmMessage[]) {
       };
     }
     if (m.role === 'tool') return { role: 'tool', tool_call_id: m.toolCallId, content: m.content };
+    if (m.role === 'user' && m.images?.length) {
+      return {
+        role: 'user',
+        content: [{ type: 'text', text: m.content || ' ' }, ...m.images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.data}` } }))],
+      };
+    }
     return { role: m.role, content: m.content };
   });
 }

@@ -50,6 +50,7 @@ export function toGemini(messages: LlmMessage[]): { system: string[]; contents: 
     const role = m.role === 'assistant' ? 'model' : 'user';
     const parts: any[] = [];
     if (m.content) parts.push({ text: m.content });
+    for (const i of m.images ?? []) parts.push({ inlineData: { mimeType: i.mime, data: i.data } });
     for (const tc of m.toolCalls ?? []) {
       nameById.set(tc.id, tc.name);
       parts.push({

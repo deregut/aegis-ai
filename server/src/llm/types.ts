@@ -13,6 +13,8 @@ export interface LlmMessage {
   reasoning?: string;
   toolCallId?: string;
   toolCalls?: LlmToolCall[];
+  /** images sent with a user message (base64, no data: prefix) */
+  images?: { mime: string; data: string }[];
 }
 
 export interface LlmToolCall {

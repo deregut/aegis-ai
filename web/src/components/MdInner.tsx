@@ -27,6 +27,32 @@ function Mermaid({ code }: { code: string }) {
   return <div ref={ref} />;
 }
 
+/** Code block with its language and a Copy button. */
+function Pre(props: any) {
+  const ref = useRef<HTMLPreElement>(null);
+  const [copied, setCopied] = useState(false);
+  const lang = /language-(\w+)/.exec(props.children?.props?.className ?? '')?.[1];
+  if (lang === 'mermaid') return <>{props.children}</>;
+  return (
+    <div style={{ position: 'relative' }}>
+      <div style={{ position: 'absolute', top: 6, right: 8, display: 'flex', gap: 8, alignItems: 'center', fontSize: 11, color: '#64748b' }}>
+        {lang && <span>{lang}</span>}
+        <button
+          onClick={() => {
+            navigator.clipboard?.writeText(ref.current?.innerText ?? '');
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }}
+          style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 6, color: '#cbd5e1', fontSize: 11, padding: '2px 8px', cursor: 'pointer' }}
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <pre ref={ref} {...props} />
+    </div>
+  );
+}
+
 function MdInnerImpl({ children }: { children: string }) {
   return (
     <div className="markdown-body">
@@ -43,6 +69,7 @@ function MdInnerImpl({ children }: { children: string }) {
               </code>
             );
           },
+          pre: Pre,
           a(props) {
             return <a {...props} target="_blank" rel="noopener noreferrer" />;
           },

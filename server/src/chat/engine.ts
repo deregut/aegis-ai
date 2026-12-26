@@ -34,7 +34,7 @@ export const MODE_MAX_STEPS: Record<PermissionMode, number> = {
 
 
 export type ChatStreamEvent =
-  | { type: 'user_message'; id: string; content: string; parentId: string | null }
+  | { type: 'user_message'; id: string; content: string; parentId: string | null; attachments?: Attachment[] }
   | { type: 'assistant_start'; id: string; parentId: string }
   | { type: 'assistant_message'; id: string; content: string }
   | { type: 'delta'; text: string }
@@ -54,6 +54,8 @@ export interface RunTurnInput {
   content: string;
   /** Re-run from an existing user message instead of inserting a new one (regenerate). */
   reuseUserMessageId?: string;
+  /** ids of files (in the conversation's file space) attached to the new user message */
+  attachments?: string[];
   model?: string;
   signal?: AbortSignal;
   /** Requested mode. Without allowEscalation it can only make the run stricter. */
@@ -112,6 +114,68 @@ export interface ChainRow {
   toolName?: string | null;
   toolCalls: unknown;
   orderNum: number;
+  attachments?: unknown;
+}
+
+export interface Attachment {
+  fileId: string;
+  name: string;
+  mime: string;
+  size: number;
+  path: string;
+}
+
+const IMAGE_MIME = /^image\/(png|jpe?g|gif|webp)$/i;
+const TEXTISH = (a: Attachment) =>
+  /^text\//i.test(a.mime) || /json|xml|javascript|yaml|csv|markdown/i.test(a.mime) || /\.(md|txt|csv|tsv|json|ya?ml|xml|html?|js|ts|tsx|jsx|py|go|rs|java|c|cpp|h|cs|rb|php|sh|sql|log|toml|ini)$/i.test(a.name);
+
+/**
+ * Turn attachments into model input. The latest few user messages get the real
+ * content (images as image parts, text files inlined); older ones keep a short
+ * note so the history stays small. Every attachment names its path so the model
+ * can open it again with file_read.
+ */
+async function hydrateAttachments(rows: ChainRow[], chain: LlmMessage[]): Promise<void> {
+  const { getObject } = await import('../storage/storage.js');
+  const withAtt = rows.map((r, i) => ({ r, i })).filter(({ r }) => r.role === 'user' && Array.isArray(r.attachments) && (r.attachments as unknown[]).length);
+  const recent = new Set(withAtt.slice(-3).map(({ i }) => i));
+  for (const { r, i } of withAtt) {
+    const msg = chain[i];
+    if (!msg) continue;
+    const notes: string[] = [];
+    for (const a of r.attachments as Attachment[]) {
+      const where = `${a.path ? `${a.path}/` : ''}${a.name}`;
+      if (!recent.has(i)) {
+        notes.push(`[Attached earlier: ${where} (${a.mime}) — open it with file_read if needed]`);
+        continue;
+      }
+      try {
+        if (IMAGE_MIME.test(a.mime) && a.size <= 8_000_000) {
+          const { body } = await getObject(await keyOf(a.fileId), 8_000_000);
+          let bin = '';
+          for (let k = 0; k < body.length; k += 0x8000) bin += String.fromCharCode(...body.subarray(k, k + 0x8000));
+          (msg.images ??= []).push({ mime: a.mime.toLowerCase().replace('jpg', 'jpeg'), data: btoa(bin) });
+          notes.push(`[Attached image: ${where}]`);
+        } else if (TEXTISH(a)) {
+          const { body, truncated } = await getObject(await keyOf(a.fileId), 200_000);
+          const text = new TextDecoder().decode(body);
+          notes.push(`[Attached file: ${where}]\n\`\`\`\n${text}${truncated ? '\n…(truncated, use file_read for the rest)' : ''}\n\`\`\``);
+        } else {
+          notes.push(`[Attached file: ${where} (${a.mime}, ${a.size} bytes) — binary; open it with file_read]`);
+        }
+      } catch (e) {
+        notes.push(`[Attached file: ${where} — could not be loaded: ${errMsg(e)}]`);
+      }
+    }
+    msg.content = `${msg.content}\n\n${notes.join('\n\n')}`.trim();
+  }
+}
+
+async function keyOf(fileId: string): Promise<string> {
+  const { files } = await import('../db/schema.js');
+  const [f] = await db.select({ key: files.key }).from(files).where(eq(files.id, fileId));
+  if (!f) throw new Error('file was deleted');
+  return f.key;
 }
 
 /** Walk parent links from `leafId` to the root (oldest → newest). Cycle-safe. */
@@ -195,17 +259,26 @@ async function buildChain(opts: {
       toolName: messages.toolName,
       toolCalls: messages.toolCalls,
       orderNum: messages.orderNum,
+      attachments: messages.attachments,
     })
     .from(messages)
     .where(eq(messages.conversationId, opts.conversationId))) as ChainRow[];
   const rows = walkChain(all, opts.leafId);
   const total = rows.reduce((n, r) => n + estimateTokens(r.content, r.reasoning, r.toolCalls ? JSON.stringify(r.toolCalls) : ''), 0);
-  if (total <= opts.budget) return rows.map(rowToLlm);
+  if (total <= opts.budget) {
+    const chain = rows.map(rowToLlm);
+    await hydrateAttachments(rows, chain);
+    return chain;
+  }
 
   const cut = compressionCut(rows, Math.floor(opts.budget * 0.6));
   const head = rows.slice(0, cut);
   const tail = rows.slice(cut);
-  if (!head.length) return tail.map(rowToLlm);
+  if (!head.length) {
+    const chain = tail.map(rowToLlm);
+    await hydrateAttachments(tail, chain);
+    return chain;
+  }
 
   const [conv] = await db.select({ summary: conversations.summary }).from(conversations).where(eq(conversations.id, opts.conversationId));
   const stored = parseSummary(conv?.summary);
@@ -241,7 +314,9 @@ async function buildChain(opts: {
       .set({ summary: JSON.stringify({ upTo: head[head.length - 1].id, text } satisfies StoredSummary) })
       .where(eq(conversations.id, opts.conversationId));
   }
-  return [{ role: 'system', content: `[Summary of earlier conversation]\n${text}` }, ...tail.map(rowToLlm)];
+  const tailChain = tail.map(rowToLlm);
+  await hydrateAttachments(tail, tailChain);
+  return [{ role: 'system', content: `[Summary of earlier conversation]\n${text}` }, ...tailChain];
 }
 
 /** Insert a message with the next order number computed atomically in SQL. */
@@ -255,12 +330,14 @@ async function insertMessage(values: {
   toolCallId?: string | null;
   toolName?: string | null;
   toolCalls?: unknown;
+  attachments?: Attachment[] | null;
 }): Promise<string> {
   const [row] = await db
     .insert(messages)
     .values({
       ...values,
       toolCalls: (values.toolCalls ?? null) as any,
+      attachments: (values.attachments?.length ? values.attachments : null) as any,
       orderNum: sql`(SELECT COALESCE(MAX(order_num), 0) + 1 FROM messages WHERE conversation_id = ${values.conversationId})`,
     })
     .returning({ id: messages.id });
@@ -332,8 +409,22 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
         return;
       }
     }
-    userMsgId = await insertMessage({ conversationId, parentId: input.parentId ?? null, role: 'user', content: userContent });
-    yield { type: 'user_message', id: userMsgId, content: userContent, parentId: input.parentId ?? null };
+    // Attachments must be files in this conversation's own file space.
+    let atts: Attachment[] = [];
+    if (input.attachments?.length) {
+      const { files } = await import('../db/schema.js');
+      const { inArray, isNull, and } = await import('drizzle-orm');
+      const found = await db.select().from(files).where(and(inArray(files.id, input.attachments.slice(0, 10)), isNull(files.deletedAt)));
+      atts = found
+        .filter((f) => (f.projectId ?? null) === (conv.projectId ?? null))
+        .map((f) => ({ fileId: f.id, name: f.name, mime: f.mime, size: Number(f.size), path: f.path }));
+      if (atts.length !== Math.min(input.attachments.length, 10)) {
+        yield { type: 'error', message: "An attachment is missing or belongs to another project's files." };
+        return;
+      }
+    }
+    userMsgId = await insertMessage({ conversationId, parentId: input.parentId ?? null, role: 'user', content: userContent, attachments: atts });
+    yield { type: 'user_message', id: userMsgId, content: userContent, parentId: input.parentId ?? null, attachments: atts };
   }
   // First message names the conversation.
   const title = conv.title === 'New chat' && !input.reuseUserMessageId ? userContent.replace(/\s+/g, ' ').trim().slice(0, 60) || 'New chat' : conv.title;

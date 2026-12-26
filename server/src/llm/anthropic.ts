@@ -44,7 +44,8 @@ export function toAnthropic(messages: LlmMessage[]): { system: string[]; message
       push('assistant', blocks);
       continue;
     }
-    if (m.content) push('user', [{ type: 'text', text: m.content }]);
+    const imgs = (m.images ?? []).map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mime, data: i.data } }));
+    if (m.content || imgs.length) push('user', [...imgs, ...(m.content ? [{ type: 'text', text: m.content }] : [])]);
   }
   // Keep simple text-only messages as plain strings (smaller payload, same meaning).
   const messagesOut = out.map((m) =>

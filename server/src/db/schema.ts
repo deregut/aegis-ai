@@ -111,6 +111,8 @@ export const messages = pgTable(
     toolCallId: text('tool_call_id'),
     toolName: text('tool_name'),
     toolCalls: jsonb('tool_calls'),
+    /** files attached to a user message: [{ fileId, name, mime, size, path }] */
+    attachments: jsonb('attachments'),
     orderNum: integer('order_num').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },

@@ -125,8 +125,17 @@ const zMode = z.enum(['readonly', 'smart', 'root']);
 apiRoutes.get('/conversations', async (c) => {
   const projectId = c.req.query('projectId');
   const limit = Math.min(Number(c.req.query('limit')) || 200, 1000);
-  const where = projectId && UUID_RE.test(projectId) ? eq(schema.conversations.projectId, projectId) : undefined;
-  const rows = await db.select().from(schema.conversations).where(where).orderBy(desc(schema.conversations.updatedAt)).limit(limit);
+  const q = (c.req.query('q') ?? '').trim().slice(0, 200);
+  const conds = [];
+  if (projectId && UUID_RE.test(projectId)) conds.push(eq(schema.conversations.projectId, projectId));
+  if (q) {
+    // title or any message text contains the query (case-insensitive)
+    const like = `%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+    conds.push(
+      sql`(${schema.conversations.title} ILIKE ${like} OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = ${schema.conversations.id} AND m.role IN ('user','assistant') AND m.content ILIKE ${like}))`,
+    );
+  }
+  const rows = await db.select().from(schema.conversations).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.conversations.updatedAt)).limit(limit);
   return c.json(rows);
 });
 
@@ -186,7 +195,8 @@ apiRoutes.get('/conversations/:id/export', async (c) => {
 
 // ── chat streaming (SSE) ─────────────────────────────────────────────────────
 const chatBody = z.object({
-  content: z.string().min(1).max(200_000),
+  content: z.string().max(200_000),
+  attachments: z.array(zUuid).max(10).optional(),
   parentId: zUuidOrNull,
   model: z.string().max(200).optional(),
   mode: zMode.optional(),
@@ -197,11 +207,13 @@ const chatBody = z.object({
 
 apiRoutes.post('/chat/:id', async (c) => {
   const b = await body(c, chatBody);
+  if (!b.content.trim() && !b.attachments?.length) throw new HttpError(400, 'message is empty');
   const abort = new AbortController();
   const input: RunTurnInput = {
     conversationId: idParam(c),
     parentId: b.parentId ?? null,
-    content: b.content,
+    content: b.content || (b.attachments?.length ? '(see attachments)' : ''),
+    attachments: b.attachments,
     model: b.model,
     // The owner's own UI may pick a mode explicitly; API-token clients can only restrict.
     mode: b.mode,

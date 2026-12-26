@@ -2,6 +2,9 @@
 
 ## 1.2.0 — usability pass
 
+- Chat attachments: attach, paste or drop images and files; images go to the model as image input (all three API formats), text files are inlined, other files are referenced for file_read. Attachments live in the chat's own file space.
+- Chat search across titles and message text; move a chat to another project; code blocks show their language and a Copy button.
+
 - Streaming survives reverse proxies (no-transform / X-Accel-Buffering headers, padding, heartbeat); turns keep running and are saved if the browser disconnects, with automatic catch-up in the UI; explicit Stop.
 - Chat window redesign: your message shows instantly, typing indicator, centred conversation, auto-growing composer, rename chats, timestamps; selectors show the project/agent defaults that apply; regenerate/edit keep the chosen agent.
 - Smart mode no longer asks for everyday work: file writes in the chat's own project (versioned), memory, code, image/sub-agent calls run directly; it asks for deleting files, HTTP requests that send data or use a secret, and MCP tools not marked read-only. New Tools page lists every tool and lets you set each to default / always run / always ask / off; agents can be limited to chosen tools.
