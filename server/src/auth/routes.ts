@@ -3,7 +3,7 @@ import { setCookie, deleteCookie } from 'hono/cookie';
 import { db } from '../db/client.js';
 import { owners } from '../db/schema.js';
 import { eq, sql } from 'drizzle-orm';
-import { pbkdf2Hash, verifyPbkdf2 } from '../lib/crypto.js';
+import { needsRehash, pbkdf2Hash, verifyPbkdf2 } from '../lib/crypto.js';
 import { createSession, SESSION_COOKIE, cookieOptions } from './session.js';
 import { ensureOwner, invalidateOwnerCache } from './owner.js';
 import { clientIp, lockedFor, recordFailure, recordSuccess } from './throttle.js';
@@ -28,6 +28,12 @@ publicAuthRoutes.post('/login', async (c) => {
     return c.json({ error: 'invalid credentials' }, 401);
   }
   await recordSuccess(ip);
+  if (needsRehash(owner.passwordHash)) {
+    // Upgrade older hashes to the current format (also readable on Workers).
+    const { hash, salt } = await pbkdf2Hash(password);
+    await db.update(owners).set({ passwordHash: hash, salt }).where(eq(owners.id, owner.id));
+    invalidateOwnerCache();
+  }
   setCookie(c, SESSION_COOKIE, await createSession(owner.id, undefined, owner.sessionVersion), cookieOptions());
   return c.json({ ok: true });
 });

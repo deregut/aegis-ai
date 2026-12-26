@@ -88,29 +88,50 @@ export function safeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-/** PBKDF2 hash of a password with a random salt (for owner password). */
-export async function pbkdf2Hash(password: string): Promise<{ hash: string; salt: string }> {
-  const salt = c.getRandomValues(new Uint8Array(16));
+/**
+ * PBKDF2-SHA256 iterations. 100,000 is the highest count Cloudflare Workers'
+ * WebCrypto accepts, so one hash works on every runtime.
+ */
+export const PBKDF2_ITERATIONS = 100_000;
+/** Hashes written before the iteration count was stored used 210,000 (Node only). */
+const LEGACY_ITERATIONS = 210_000;
+const HASH_PREFIX = 'pbkdf2-sha256$';
+
+async function derive(password: string, salt: Uint8Array<ArrayBuffer>, iterations: number): Promise<string> {
   const keyMaterial = await c.subtle.importKey('raw', utf8encode(password), 'PBKDF2', false, ['deriveBits']);
-  const bits = await c.subtle.deriveBits(
-    { name: 'PBKDF2', salt, iterations: 210_000, hash: 'SHA-256' },
-    keyMaterial,
-    256,
-  );
-  return {
-    hash: b64encode(new Uint8Array(bits)),
-    salt: b64encode(salt),
-  };
+  const bits = await c.subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, keyMaterial, 256);
+  return b64encode(new Uint8Array(bits));
 }
 
-export async function verifyPbkdf2(password: string, saltB64: string, expectedHashB64: string): Promise<boolean> {
-  const salt = b64decode(saltB64);
-  const keyMaterial = await c.subtle.importKey('raw', utf8encode(password), 'PBKDF2', false, ['deriveBits']);
-  const bits = await c.subtle.deriveBits(
-    { name: 'PBKDF2', salt, iterations: 210_000, hash: 'SHA-256' },
-    keyMaterial,
-    256,
-  );
-  const actual = b64encode(new Uint8Array(bits));
-  return safeEqual(actual, expectedHashB64);
+/** PBKDF2 hash of a password with a random salt. `hash` is "pbkdf2-sha256$<iterations>$<base64>". */
+export async function pbkdf2Hash(password: string): Promise<{ hash: string; salt: string }> {
+  const salt = c.getRandomValues(new Uint8Array(16));
+  return { hash: `${HASH_PREFIX}${PBKDF2_ITERATIONS}$${await derive(password, salt, PBKDF2_ITERATIONS)}`, salt: b64encode(salt) };
+}
+
+function parseHash(stored: string): { iterations: number; digest: string } {
+  if (stored.startsWith(HASH_PREFIX)) {
+    const [iter, digest] = stored.slice(HASH_PREFIX.length).split('$');
+    return { iterations: Number(iter), digest: digest ?? '' };
+  }
+  return { iterations: LEGACY_ITERATIONS, digest: stored };
+}
+
+/** True when a stored hash should be re-written in the current format. */
+export function needsRehash(stored: string): boolean {
+  return parseHash(stored).iterations !== PBKDF2_ITERATIONS;
+}
+
+/**
+ * Verify a password. Returns false (never throws) when the runtime can't
+ * compute the stored hash, e.g. a legacy 210k-iteration hash on Workers.
+ */
+export async function verifyPbkdf2(password: string, saltB64: string, storedHash: string): Promise<boolean> {
+  const { iterations, digest } = parseHash(storedHash);
+  if (!Number.isInteger(iterations) || iterations < 1 || !digest) return false;
+  try {
+    return safeEqual(await derive(password, b64decode(saltB64), iterations), digest);
+  } catch {
+    return false;
+  }
 }
