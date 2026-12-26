@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Button, Input, Card, Select, Textarea } from '../components/ui';
+import { Button, Input, Card, Select, Textarea, PageHeader, Empty } from '../components/ui';
 
 interface Sched {
   id: string; name: string; kind: string; tz: string; cronExpr?: string | null; intervalMinutes?: number | null; hour?: number | null; minute: number; weekday?: number | null;
@@ -50,7 +50,9 @@ export default function SchedulesPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.schedules')}</h2>
+      <PageHeader title={t('nav.schedules')}>
+        Run a prompt automatically — once, every few minutes, daily, weekly or by cron. Each run posts its answer into a chat named after the schedule.
+      </PageHeader>
       <Card title={t('schedules.new')}>
         <div style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -82,6 +84,7 @@ export default function SchedulesPage() {
           {err && <div style={{ color: '#f87171' }}>{err}</div>}
         </div>
       </Card>
+      {!list.length && <Empty>No schedules yet. Example: every weekday at 09:00, “Summarise yesterday’s new files”.</Empty>}
       {list.map((s) => (
         <Card key={s.id} title={s.name}
           actions={
@@ -89,7 +92,7 @@ export default function SchedulesPage() {
               <Button variant="ghost" onClick={async () => { try { await api(`/schedules/${s.id}`, { method: 'PUT', body: JSON.stringify({ enabled: !s.enabled }) }); } catch (e: any) { setErr(e.message); } load(); }}>
                 {s.enabled ? 'on' : 'off'}
               </Button>
-              <Button variant="danger" onClick={async () => { await api(`/schedules/${s.id}`, { method: 'DELETE' }); load(); }}>{t('common.delete')}</Button>
+              <Button variant="danger" onClick={async () => { if (confirm(`Delete schedule "${s.name}"?`)) { await api(`/schedules/${s.id}`, { method: 'DELETE' }); load(); } }}>{t('common.delete')}</Button>
             </>
           }
         >

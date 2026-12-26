@@ -59,7 +59,7 @@ export async function registerUploadedFile(opts: { key: string; name: string; pr
 /** Server-side write (file_write / file_edit). Every write is a new object + version row. */
 export async function writeTextFile(projectId: string | null, fullPath: string, content: string, mime = 'text/plain; charset=utf-8'): Promise<FileRow> {
   const { path, name } = splitFilePath(fullPath);
-  const key = newObjectKey(name);
+  const key = newObjectKey(name, projectId);
   const bytes = new TextEncoder().encode(content);
   await putObject(key, bytes, mime);
   const existing = await findFile(projectId, path, name);

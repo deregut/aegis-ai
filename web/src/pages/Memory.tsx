@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Button, Input, Card, Select } from '../components/ui';
+import { Button, Input, Card, Select, PageHeader, Empty } from '../components/ui';
 
 interface Mem { id: string; content: string; scope: string; projectId?: string | null; conversationId?: string | null; hasEmbedding?: boolean; createdAt?: string }
 
@@ -31,7 +31,9 @@ export default function MemoryPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.memory')}</h2>
+      <PageHeader title={t('nav.memory')}>
+        Facts the assistant remembers between chats. Global memories apply everywhere, project memories only inside that project, and conversation memories are saved by the assistant inside a single chat. Relevant memories are added to each chat automatically.
+      </PageHeader>
       <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
         <Select value={scope} onChange={(e) => setScope(e.target.value)} style={{ width: 180 }}>
           <option value="global">{t('memory.global')}</option>
@@ -52,8 +54,10 @@ export default function MemoryPage() {
         </div>
       )}
       {err && <div style={{ color: '#f87171', marginBottom: 8 }}>{err}</div>}
+      {scope === 'conversation' && <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 12 }}>Conversation memories are written by the assistant during a chat; you can review and delete them here.</div>}
+      {!items.length && <Empty>{scope === 'project' && !projectId ? 'Choose a project to see its memories.' : 'Nothing remembered here yet. Add a fact above, or tell the assistant "remember that…" in a chat.'}</Empty>}
       {items.map((m) => (
-        <Card key={m.id} actions={<Button variant="danger" onClick={async () => { await api(`/memories/${m.id}`, { method: 'DELETE' }); load(); }}>{t('common.delete')}</Button>}>
+        <Card key={m.id} actions={<Button variant="danger" onClick={async () => { if (confirm('Delete this memory?')) { await api(`/memories/${m.id}`, { method: 'DELETE' }); load(); } }}>{t('common.delete')}</Button>}>
           <div style={{ fontSize: 14, color: '#e5e7eb' }}>{m.content}</div>
           <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>
             {m.scope}{m.projectId ? ` · ${projects.find((p) => p.id === m.projectId)?.name ?? m.projectId}` : ''}{m.hasEmbedding === false ? ' · no embedding (not searchable by meaning yet)' : ''}

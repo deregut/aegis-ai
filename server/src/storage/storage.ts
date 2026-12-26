@@ -44,8 +44,13 @@ export function sanitizeFilename(name: string): string {
   return clean && clean !== '.' && clean !== '..' ? clean : 'file';
 }
 
-export function newObjectKey(filename: string): string {
-  return `files/${crypto.randomUUID()}/${sanitizeFilename(filename)}`;
+/** Storage prefix of a file space: one folder per project, `general` for files outside projects. */
+export function spacePrefix(projectId: string | null | undefined): string {
+  return `files/${projectId || 'general'}/`;
+}
+
+export function newObjectKey(filename: string, projectId?: string | null): string {
+  return `${spacePrefix(projectId)}${crypto.randomUUID()}/${sanitizeFilename(filename)}`;
 }
 
 async function presign(url: string, method: string, headers?: Record<string, string>): Promise<string> {

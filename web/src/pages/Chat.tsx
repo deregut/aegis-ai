@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { api, apiDownload, apiUrl, readEvents } from '../api/client';
 import { t } from '../i18n';
 import { Button, Select, Textarea } from '../components/ui';
@@ -20,7 +20,7 @@ interface Msg {
   orderNum: number;
 }
 interface Project { id: string; name: string }
-interface Agent { id: string; name: string }
+interface Agent { id: string; name: string; enabled?: boolean }
 
 /** children by parent, newest last */
 function childrenOf(all: Msg[]) {
@@ -63,6 +63,7 @@ function chainTo(leaf: string | null, all: Msg[]): Msg[] {
 export default function ChatPage() {
   const { conversationId: routeId } = useParams();
   const nav = useNavigate();
+  const [search] = useSearchParams();
   const [convos, setConvos] = useState<Conv[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
@@ -104,6 +105,14 @@ export default function ChatPage() {
       .then((list) => setModelOptions([...new Set(list.filter((p) => p.enabled).flatMap((p) => (p.models?.length ? p.models : p.model ? [p.model] : [])))]))
       .catch(() => {});
   }, [refreshConvos]);
+
+  // Deep links from Projects / Agents: /chat?project=… or /chat?agent=…
+  useEffect(() => {
+    const p = search.get('project');
+    const a = search.get('agent');
+    if (p) setNewProjectId(p);
+    if (a) setAgentId(a);
+  }, [search]);
 
   useEffect(() => {
     if (routeId && routeId === freshConvRef.current) return;
@@ -276,33 +285,44 @@ export default function ChatPage() {
             onClick={() => nav(`/chat/${c.id}`)}
             style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 10px', borderRadius: 8, cursor: 'pointer', background: c.id === routeId ? '#1f2937' : 'transparent', marginBottom: 4, fontSize: 13, color: '#d1d5db' }}
           >
-            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
+            <span style={{ flex: 1, minWidth: 0 }}>
+              <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
+              {c.projectId && <span style={{ display: 'block', fontSize: 11, color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{projects.find((p) => p.id === c.projectId)?.name ?? 'project'}</span>}
+            </span>
             <button title="Delete" onClick={(e) => { e.stopPropagation(); removeConv(c.id); }} style={{ background: 'none', border: 'none', color: '#6b7280', cursor: 'pointer' }}>×</button>
           </div>
         ))}
       </aside>
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
         <div style={{ display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          {!routeId && (
-            <Select value={newProjectId} onChange={(e) => setNewProjectId(e.target.value)} style={{ width: 180 }}>
+          {!routeId ? (
+            <Select value={newProjectId} onChange={(e) => setNewProjectId(e.target.value)} style={{ width: 180 }} title="Project for the new chat">
               <option value="">No project</option>
               {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </Select>
+          ) : (
+            (() => {
+              const pid = convos.find((c) => c.id === routeId)?.projectId;
+              const pname = pid ? projects.find((p) => p.id === pid)?.name : null;
+              return pname ? <span style={{ fontSize: 13, color: '#9ca3af' }}>Project: {pname}</span> : null;
+            })()
           )}
-          <input list="models" placeholder="model (default)" value={model} onChange={(e) => setModel(e.target.value)} style={{ background: '#111827', border: '1px solid #1f2937', borderRadius: 8, padding: '6px 10px', color: '#e5e7eb', width: 180 }} />
-          <datalist id="models">
-            {modelOptions.map((m) => <option key={m} value={m} />)}
-          </datalist>
-          <Select value={mode} onChange={(e) => setMode(e.target.value)} style={{ width: 170 }}>
-            <option value="">mode: project default</option>
-            <option value="readonly">readonly</option>
+          <Select value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 200 }} title="Model">
+            <option value="">{modelOptions.length ? 'default model' : 'no model configured'}</option>
+            {modelOptions.map((m) => <option key={m} value={m}>{m}</option>)}
+          </Select>
+          <Select value={mode} onChange={(e) => setMode(e.target.value)} style={{ width: 190 }} title="Permissions for this turn">
+            <option value="">permissions: default</option>
+            <option value="readonly">read-only</option>
             <option value="smart">smart (approve risky tools)</option>
-            <option value="root">root (no approvals)</option>
+            <option value="root">full access (no approvals)</option>
           </Select>
-          <Select value={agentId} onChange={(e) => setAgentId(e.target.value)} style={{ width: 160 }}>
-            <option value="">no agent</option>
-            {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-          </Select>
+          {agents.length > 0 && (
+            <Select value={agentId} onChange={(e) => setAgentId(e.target.value)} style={{ width: 180 }} title="Agent">
+              <option value="">default assistant</option>
+              {agents.filter((a) => a.enabled !== false).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </Select>
+          )}
           {routeId && (
             <Button variant="ghost" onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)} style={{ marginLeft: 'auto' }}>
               {t('chat.exportMarkdown')}
@@ -310,7 +330,17 @@ export default function ChatPage() {
           )}
         </div>
         <div style={{ flex: 1, overflowY: 'auto', padding: '8px 4px' }}>
-          {!routeId && !visible.length && <div style={{ color: '#6b7280', textAlign: 'center', marginTop: 60 }}>{t('chat.noConversation')}</div>}
+          {!routeId && !visible.length && (
+            <div style={{ color: '#6b7280', textAlign: 'center', marginTop: 60, lineHeight: 1.7 }}>
+              {modelOptions.length ? (
+                t('chat.noConversation')
+              ) : (
+                <>
+                  No chat model is set up yet. <Link to="/settings" style={{ color: '#a5b4fc' }}>Add a provider in Settings</Link> with your endpoint, API key and models, then come back.
+                </>
+              )}
+            </div>
+          )}
           {visible.map((m) => {
             const sibs = (kids.get(m.parentId ?? null) ?? []).filter((s) => s.role === m.role && !s.id.startsWith('tmp-'));
             return (

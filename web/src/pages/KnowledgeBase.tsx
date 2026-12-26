@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Button, Input, Card, Select, Textarea } from '../components/ui';
+import { Button, Input, Card, Select, Textarea, PageHeader, Empty } from '../components/ui';
 
 interface KB { id: string; name: string; projectId?: string | null; chunkCount?: number }
 interface QResult { chunk: { content: string; score?: number }; source?: string }
@@ -21,6 +21,8 @@ export default function KnPage() {
   const [query, setQuery] = useState('');
   const [qKb, setQKb] = useState('');
   const [results, setResults] = useState<QResult[]>([]);
+  const [spaceFiles, setSpaceFiles] = useState<{ id: string; name: string; path: string }[]>([]);
+  const [fileId, setFileId] = useState('');
 
   const load = () => api<KB[]>('/kb').then((r) => { setList(r); if (!qKb && r[0]) setQKb(r[0].id); }).catch(() => {});
   useEffect(() => { load(); api('/projects').then(setProjects).catch(() => {}); }, []);
@@ -41,15 +43,22 @@ export default function KnPage() {
     setText(parts.map((p) => p.text).join('\n\n'));
   };
 
+  const openIngest = (k: KB) => {
+    setIngestFor(k);
+    setMsg('');
+    setFileId('');
+    api<{ id: string; name: string; path: string }[]>(`/files${k.projectId ? `?projectId=${k.projectId}` : ''}`).then(setSpaceFiles).catch(() => setSpaceFiles([]));
+  };
   const ingest = async () => {
-    if (!ingestFor || !text.trim()) return;
+    if (!ingestFor || (!text.trim() && !fileId)) return;
     setBusy(true);
     setMsg('');
     try {
-      const r = await api<{ ingested: number; embedded: boolean; warning?: string }>(`/kb/${ingestFor.id}/ingest`, { method: 'POST', body: JSON.stringify({ sourceName: sourceName || 'pasted text', text }) });
+      const r = await api<{ ingested: number; embedded: boolean; warning?: string }>(`/kb/${ingestFor.id}/ingest`, { method: 'POST', body: JSON.stringify(fileId ? { fileId } : { sourceName: sourceName || 'pasted text', text }) });
       setMsg(`Ingested ${r.ingested} chunks${r.embedded ? ' with embeddings' : ''}.${r.warning ? ' ' + r.warning : ''}`);
       setText('');
       setSourceName('');
+      setFileId('');
       load();
     } catch (e: any) {
       setMsg(e.message);
@@ -70,33 +79,42 @@ export default function KnPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.kb')}</h2>
+      <PageHeader title={t('nav.kb')}>
+        Collections of documents the assistant can search when answering. Add text or files to a knowledge base; chats in the same project (or any chat, for knowledge bases without a project) can look things up in it. Needs an embedding service in Settings for meaning-based search; keyword search always works.
+      </PageHeader>
       <Card>
         <div style={{ display: 'flex', gap: 8 }}>
-          <Input placeholder={t('kb.new')} value={name} onChange={(e) => setName(e.target.value)} />
+          <Input placeholder="New knowledge base name" value={name} onChange={(e) => setName(e.target.value)} />
           <Select value={projectId} onChange={(e) => setProjectId(e.target.value)} style={{ width: 200 }}>
-            <option value="">No project</option>
+            <option value="">Shared (all chats)</option>
             {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </Select>
           <Button onClick={create}>{t('common.add')}</Button>
         </div>
       </Card>
       {ingestFor && (
-        <Card title={`${t('kb.ingest')}: ${ingestFor.name}`} actions={<Button variant="ghost" onClick={() => setIngestFor(null)}>{t('common.cancel')}</Button>}>
+        <Card title={`Add content to ${ingestFor.name}`} actions={<Button variant="ghost" onClick={() => setIngestFor(null)}>{t('common.cancel')}</Button>}>
           <div style={{ display: 'grid', gap: 8 }}>
-            <input type="file" multiple onChange={readFiles} style={{ color: '#9ca3af' }} />
+            {spaceFiles.length > 0 && (
+              <Select value={fileId} onChange={(e) => setFileId(e.target.value)}>
+                <option value="">— from your computer or pasted text (below) —</option>
+                {spaceFiles.map((f) => <option key={f.id} value={f.id}>From Files: {f.path ? `${f.path}/` : ''}{f.name}</option>)}
+              </Select>
+            )}
+            <input type="file" multiple onChange={readFiles} style={{ color: '#9ca3af' }} disabled={!!fileId} />
             <Input placeholder="source name" value={sourceName} onChange={(e) => setSourceName(e.target.value)} />
             <Textarea placeholder="…or paste text here" value={text} onChange={(e) => setText(e.target.value)} style={{ minHeight: 160 }} />
-            <Button onClick={ingest} disabled={busy || !text.trim()}>{busy ? t('common.loading') : t('kb.ingest')}</Button>
+            <Button onClick={ingest} disabled={busy || (!text.trim() && !fileId)}>{busy ? t('common.loading') : t('kb.ingest')}</Button>
           </div>
         </Card>
       )}
       {msg && <div style={{ color: '#a5b4fc', marginBottom: 8, fontSize: 13 }}>{msg}</div>}
+      {!list.length && <Empty>No knowledge bases yet. Name one above, then use “Add content”.</Empty>}
       {list.map((k) => (
         <Card key={k.id} title={k.name}
           actions={
             <>
-              <Button variant="ghost" onClick={() => { setIngestFor(k); setMsg(''); }}>{t('kb.ingest')}</Button>
+              <Button variant="ghost" onClick={() => openIngest(k)}>Add content</Button>
               <Button variant="danger" onClick={async () => { if (confirm(`Delete "${k.name}" and all its chunks?`)) { await api(`/kb/${k.id}`, { method: 'DELETE' }); load(); } }}>{t('common.delete')}</Button>
             </>
           }

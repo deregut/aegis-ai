@@ -177,14 +177,23 @@ async function hybridSearch(opts: { kbId: string; query: string; topK: number })
   return fused.slice(0, topK);
 }
 
+/** Knowledge bases a chat may search: its own project's, plus shared ones that belong to no project. */
+async function allowedKbs(projectId: string | null | undefined) {
+  const { or, isNull } = await import('drizzle-orm');
+  return db
+    .select({ id: knowledgeBases.id, name: knowledgeBases.name })
+    .from(knowledgeBases)
+    .where(projectId ? or(eq(knowledgeBases.projectId, projectId), isNull(knowledgeBases.projectId)) : isNull(knowledgeBases.projectId));
+}
+
 registerTool({
   name: 'kb_search',
-  description: 'Semantic + full-text search over a knowledge base (RAG). Defaults to the current project\'s knowledge base.',
+  description: "Semantic + full-text search over the knowledge bases this chat can use (its project's and the shared ones). Searches all of them unless a name is given.",
   schema: {
     type: 'object',
     properties: {
       query: { type: 'string' },
-      kbId: { type: 'string', description: 'optional knowledge base id; defaults to the project KB' },
+      kb: { type: 'string', description: 'optional knowledge base name or id to limit the search' },
       topK: { type: 'integer', description: 'default 5, max 20' },
     },
     required: ['query'],
@@ -194,15 +203,15 @@ registerTool({
   async run(input, ctx) {
     const query = String(input.query ?? '');
     const topK = Math.min(Math.max(Number(input.topK) || 5, 1), 20);
-    let kbId = typeof input.kbId === 'string' && input.kbId ? input.kbId : undefined;
-    if (!kbId && ctx.projectId) {
-      const [kb] = await db.select().from(knowledgeBases).where(eq(knowledgeBases.projectId, ctx.projectId)).limit(1);
-      kbId = kb?.id;
-    }
-    if (!kbId) return { ok: false, content: 'No knowledge base found for this context.', isError: true };
-    const results = await hybridSearch({ kbId, query, topK });
+    const allowed = await allowedKbs(ctx.projectId);
+    if (!allowed.length) return { ok: false, content: 'No knowledge base is available in this chat.', isError: true };
+    const want = String(input.kb ?? input.kbId ?? '').trim().toLowerCase();
+    const targets = want ? allowed.filter((k) => k.id === want || k.name.toLowerCase() === want) : allowed;
+    if (!targets.length) return { ok: false, content: `Unknown knowledge base. Available: ${allowed.map((k) => k.name).join(', ')}`, isError: true };
+    const all = (await Promise.all(targets.map(async (k) => (await hybridSearch({ kbId: k.id, query, topK })).map((r) => ({ ...r, kb: k.name }))))).flat();
+    const results = all.sort((a, b) => (b.score ?? 0) - (a.score ?? 0)).slice(0, topK);
     if (!results.length) return { ok: true, content: '(no KB matches)' };
-    const out = results.map((r, i) => `[${i + 1}] (${r.sourceName}) ${r.content.slice(0, 800)}`);
+    const out = results.map((r, i) => `[${i + 1}] (${r.kb} · ${r.sourceName}) ${r.content.slice(0, 800)}`);
     return { ok: true, content: out.join('\n\n'), data: results };
   },
 });

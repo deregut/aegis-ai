@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Button, Input, Card, Select } from '../components/ui';
+import { Button, Input, Card, Select, PageHeader, Empty } from '../components/ui';
 
 interface McpServer { id: string; name: string; transport: string; url: string; headersSecretId?: string | null; enabled: boolean }
 interface Secret { id: string; name: string }
@@ -50,7 +50,9 @@ export default function McpPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.mcp')}</h2>
+      <PageHeader title={t('nav.mcp')}>
+        Connect external tool servers over the Model Context Protocol (Streamable HTTP). Their tools become available to the assistant, subject to the chat's permission mode.
+      </PageHeader>
       <Card title={t('mcp.addServer')}>
         <div style={{ display: 'grid', gap: 10 }}>
           <Input placeholder="name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
@@ -69,7 +71,7 @@ export default function McpPage() {
             <>
               <Button variant="ghost" onClick={() => listTools(s)}>Tools</Button>
               <Button variant="ghost" onClick={() => toggle(s)}>{s.enabled ? 'enabled' : 'disabled'}</Button>
-              <Button variant="danger" onClick={async () => { await api(`/mcp/${s.id}`, { method: 'DELETE' }); load(); }}>{t('common.delete')}</Button>
+              <Button variant="danger" onClick={async () => { if (confirm(`Remove MCP server "${s.name}"?`)) { await api(`/mcp/${s.id}`, { method: 'DELETE' }); load(); } }}>{t('common.delete')}</Button>
             </>
           }
         >

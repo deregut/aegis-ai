@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Card, Stat, Button, Input } from '../components/ui';
+import { Card, Stat, Button, Input, PageHeader } from '../components/ui';
 
 const usd = (v: unknown) => `$${Number(v ?? 0).toFixed(4)}`;
 
@@ -29,7 +29,9 @@ export default function UsagePage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('usage.title')}</h2>
+      <PageHeader title={t('usage.title')}>
+        Estimated spend on model calls, from token counts. Set caps to stop generation automatically when a daily or monthly limit is reached.
+      </PageHeader>
       <div style={{ display: 'flex', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
         <Stat label="today (USD, UTC day)" value={usage ? usd(usage.today) : '—'} />
         <Stat label="this month (USD)" value={usage ? usd(usage.month) : '—'} />

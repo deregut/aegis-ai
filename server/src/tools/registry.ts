@@ -6,6 +6,8 @@ import { logger } from '../lib/logger.js';
 export interface ToolContext {
   projectId?: string | null;
   agentId?: string | null;
+  /** model of the current turn (skills can be limited to models) */
+  model?: string | null;
   conversationId?: string | null;
   /** Effective permission mode of the run (also caps nested agent calls). */
   mode?: PermissionMode;

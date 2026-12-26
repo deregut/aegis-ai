@@ -217,6 +217,10 @@ export const skills = pgTable('skills', {
   basePath: text('base_path').notNull(),
   skillMd: text('skill_md').notNull().default(''),
   files: jsonb('files').notNull().default(sql`'{}'::jsonb`),
+  /** agents allowed to use this skill; empty = every agent and the default assistant */
+  agentIds: text('agent_ids').array().notNull().default(sql`'{}'::text[]`),
+  /** models allowed to use this skill; empty = any model */
+  models: text('models').array().notNull().default(sql`'{}'::text[]`),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });

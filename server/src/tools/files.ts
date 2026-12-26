@@ -6,8 +6,12 @@ import { getObject, presignGet } from '../storage/storage.js';
 import { displayPath, findFile, normalizeFolderPath, softDeleteFile, splitFilePath, writeTextFile } from '../files/service.js';
 import { escapeLike } from '../lib/sqlutil.js';
 
+/** The file space a chat may touch: its own project's files, or the General space outside projects. */
+const spaceOf = (projectId: string | null | undefined) => (projectId ? eq(files.projectId, projectId) : isNull(files.projectId));
+
 /**
- * File tools operate in the current project's file space. Blobs live in object
+ * File tools operate only in the current chat's file space (its project, or
+ * General when the chat has no project) — never in another project's files. Blobs live in object
  * storage; every write/delete is versioned (file_versions) and restorable.
  */
 
@@ -26,9 +30,8 @@ registerTool({
   permission: 'readonly',
   readonly: true,
   async run(input, ctx) {
-    if (!ctx.projectId) return { ok: false, content: 'No project context.', isError: true };
     const folder = normalizeFolderPath(input.path);
-    const base = and(eq(files.projectId, ctx.projectId), isNull(files.deletedAt));
+    const base = and(spaceOf(ctx.projectId), isNull(files.deletedAt));
     const where = folder ? and(base, or(eq(files.path, folder), sql`${files.path} LIKE ${escapeLike(folder) + '/%'} ESCAPE '\\'`)) : base;
     const rows = await db.select().from(files).where(where).limit(500);
     if (!rows.length) return { ok: true, content: '(empty)' };
@@ -50,9 +53,8 @@ registerTool({
   permission: 'readonly',
   readonly: true,
   async run(input, ctx) {
-    if (!ctx.projectId) return { ok: false, content: 'No project context.', isError: true };
     const { path, name } = splitFilePath(String(input.path ?? input.name ?? ''));
-    const row = await findFile(ctx.projectId, path, name);
+    const row = await findFile(ctx.projectId ?? null, path, name);
     if (!row) return { ok: false, content: `File not found: ${input.path ?? input.name}`, isError: true };
     if (!isTextual(row.mime, row.name)) {
       const url = await presignGet(row.key, row.name);
@@ -73,12 +75,11 @@ registerTool({
   permission: 'readonly',
   readonly: true,
   async run(input, ctx) {
-    if (!ctx.projectId) return { ok: false, content: 'No project context.', isError: true };
     const q = `%${escapeLike(String(input.query ?? ''))}%`;
     const rows = await db
       .select()
       .from(files)
-      .where(and(eq(files.projectId, ctx.projectId), isNull(files.deletedAt), or(ilike(files.name, q), ilike(files.path, q))))
+      .where(and(spaceOf(ctx.projectId), isNull(files.deletedAt), or(ilike(files.name, q), ilike(files.path, q))))
       .limit(200);
     return { ok: true, content: rows.length ? rows.map(displayPath).join('\n') : '(no matches)' };
   },
@@ -94,10 +95,9 @@ registerTool({
   },
   permission: 'dangerous',
   async run(input, ctx) {
-    if (!ctx.projectId) return { ok: false, content: 'No project context.', isError: true };
     const content = String(input.content ?? '');
     if (content.length > 5_000_000) return { ok: false, content: 'content too large (5MB max)', isError: true };
-    const row = await writeTextFile(ctx.projectId, String(input.path ?? ''), content);
+    const row = await writeTextFile(ctx.projectId ?? null, String(input.path ?? ''), content);
     return { ok: true, content: `Wrote ${displayPath(row)} (v${row.version}, ${row.size}b).` };
   },
 });
@@ -117,9 +117,8 @@ registerTool({
   },
   permission: 'dangerous',
   async run(input, ctx) {
-    if (!ctx.projectId) return { ok: false, content: 'No project context.', isError: true };
     const { path, name } = splitFilePath(String(input.path ?? ''));
-    const row = await findFile(ctx.projectId, path, name);
+    const row = await findFile(ctx.projectId ?? null, path, name);
     if (!row) return { ok: false, content: `File not found: ${input.path}`, isError: true };
     const { body, truncated } = await getObject(row.key, 5_000_000);
     if (truncated) return { ok: false, content: 'file too large to edit', isError: true };
@@ -131,7 +130,7 @@ registerTool({
     if (count > 1 && !input.replace_all) return { ok: false, content: `old_text occurs ${count} times; pass replace_all or a longer snippet`, isError: true };
     const replacement = String(input.new_text ?? '');
     const next = input.replace_all ? text.split(oldText).join(replacement) : text.replace(oldText, () => replacement);
-    const saved = await writeTextFile(ctx.projectId, displayPath(row), next, row.mime);
+    const saved = await writeTextFile(ctx.projectId ?? null, displayPath(row), next, row.mime);
     return { ok: true, content: `Edited ${displayPath(saved)} (v${saved.version}).` };
   },
 });
@@ -142,9 +141,8 @@ registerTool({
   schema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   permission: 'dangerous',
   async run(input, ctx) {
-    if (!ctx.projectId) return { ok: false, content: 'No project context.', isError: true };
     const { path, name } = splitFilePath(String(input.path ?? ''));
-    const row = await findFile(ctx.projectId, path, name);
+    const row = await findFile(ctx.projectId ?? null, path, name);
     if (!row) return { ok: false, content: `File not found: ${input.path}`, isError: true };
     await softDeleteFile(row);
     return { ok: true, content: `Deleted ${displayPath(row)} (restorable).` };

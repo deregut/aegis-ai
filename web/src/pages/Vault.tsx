@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Button, Input, Card } from '../components/ui';
+import { Button, Input, Card, PageHeader, Empty } from '../components/ui';
 
 interface Secret { id: string; name: string; kind: string; allowedDomains: string[] }
 interface Token { id: string; name: string; prefix: string; lastUsedAt?: string | null; createdAt: string }
@@ -39,7 +39,9 @@ export default function VaultPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.vault')}</h2>
+      <PageHeader title={t('nav.vault')}>
+        Encrypted keys and tokens for services the assistant calls on your behalf (for example a GitHub token for the http_request tool). A secret is only ever sent to the domains you list. Model provider keys are set in Settings and stored here automatically.
+      </PageHeader>
       <Card title={t('vault.newSecret')}>
         <div style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -79,7 +81,7 @@ export default function VaultPage() {
             <strong style={{ width: 160 }}>{tk.name}</strong>
             <code style={{ flex: 1, color: '#9ca3af' }}>{tk.prefix}…</code>
             <span style={{ color: '#6b7280' }}>{tk.lastUsedAt ? `used ${new Date(tk.lastUsedAt).toLocaleString()}` : 'never used'}</span>
-            <Button variant="danger" onClick={async () => { await api(`/tokens/${tk.id}`, { method: 'DELETE' }); load(); }}>Revoke</Button>
+            <Button variant="danger" onClick={async () => { if (confirm(`Revoke token "${tk.name}"? Clients using it stop working.`)) { await api(`/tokens/${tk.id}`, { method: 'DELETE' }); load(); } }}>Revoke</Button>
           </div>
         ))}
       </Card>

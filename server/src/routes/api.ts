@@ -238,7 +238,17 @@ const projectFields = z.object({
   archived: z.boolean(),
 });
 
-apiRoutes.get('/projects', async (c) => c.json(await db.select().from(schema.projects).orderBy(asc(schema.projects.name))));
+apiRoutes.get('/projects', async (c) => {
+  const rows = await db.select().from(schema.projects).orderBy(asc(schema.projects.name));
+  const count = sql<number>`count(*)::int`;
+  const [convs, files, kbs] = await Promise.all([
+    db.select({ p: schema.conversations.projectId, n: count }).from(schema.conversations).groupBy(schema.conversations.projectId),
+    db.select({ p: schema.files.projectId, n: count }).from(schema.files).where(isNull(schema.files.deletedAt)).groupBy(schema.files.projectId),
+    db.select({ p: schema.knowledgeBases.projectId, n: count }).from(schema.knowledgeBases).groupBy(schema.knowledgeBases.projectId),
+  ]);
+  const of = (list: { p: string | null; n: number }[], id: string) => Number(list.find((x) => x.p === id)?.n ?? 0);
+  return c.json(rows.map((r) => ({ ...r, conversationCount: of(convs, r.id), fileCount: of(files, r.id), kbCount: of(kbs, r.id) })));
+});
 
 apiRoutes.post('/projects', async (c) => {
   const b = await body(c, projectFields.partial().extend({ name: z.string().min(1).max(200).default('Project') }));
@@ -293,20 +303,23 @@ apiRoutes.put('/settings', async (c) => {
 const uploadReq = z.object({
   filename: z.string().min(1).max(255),
   contentType: z.string().max(200).optional(),
+  /** file space the upload goes to (null = General); decides the storage folder */
+  projectId: zUuidOrNull,
 });
 
 /** Presigned single PUT. The server picks the key; the browser must send the same Content-Type. */
 apiRoutes.post('/files/presign', async (c) => {
   const b = await body(c, uploadReq.extend({ filename: z.string().min(1).max(255).default('file') }));
   const contentType = b.contentType || 'application/octet-stream';
-  const key = newObjectKey(b.filename);
+  const key = newObjectKey(b.filename, b.projectId ?? null);
   return c.json({ url: await presignPut(key, contentType), key, contentType });
 });
 
 apiRoutes.get('/files/upload-url', async (c) => {
   const filename = c.req.query('filename') || 'file';
   const contentType = c.req.query('contentType') || 'application/octet-stream';
-  const key = newObjectKey(filename);
+  const pid = c.req.query('projectId');
+  const key = newObjectKey(filename, pid && UUID_RE.test(pid) ? pid : null);
   return c.json({ url: await presignPut(key, contentType), key, contentType });
 });
 
@@ -321,6 +334,9 @@ const completeReq = z.object({
 
 const completeUpload = async (c: Context) => {
   const b = await body(c, completeReq);
+  // An object uploaded for one project can't be registered in another project's space.
+  const { spacePrefix } = await import('../storage/storage.js');
+  if (b.key.split('/').length > 3 && !b.key.startsWith(spacePrefix(b.projectId ?? null))) throw new HttpError(400, 'object key belongs to another file space');
   try {
     const row = await registerUploadedFile({ key: b.key, name: b.filename ?? b.name ?? b.key.split('/').pop()!, projectId: b.projectId ?? null, path: b.path, mime: b.mime });
     return c.json(row, 201);
@@ -333,7 +349,7 @@ apiRoutes.post('/files', completeUpload);
 
 apiRoutes.post('/files/multipart/start', async (c) => {
   const b = await body(c, uploadReq);
-  const key = newObjectKey(b.filename);
+  const key = newObjectKey(b.filename, b.projectId ?? null);
   const { uploadId } = await multipartStart(key, b.contentType || 'application/octet-stream');
   return c.json({ uploadId, key });
 });
@@ -358,7 +374,8 @@ apiRoutes.post('/files/multipart/abort', async (c) => {
 
 apiRoutes.get('/files', async (c) => {
   const projectId = c.req.query('projectId');
-  const where = projectId && UUID_RE.test(projectId) ? and(eq(schema.files.projectId, projectId), isNull(schema.files.deletedAt)) : isNull(schema.files.deletedAt);
+  // Each project is its own file space; no projectId means the General space (files outside projects).
+  const where = projectId && UUID_RE.test(projectId) ? and(eq(schema.files.projectId, projectId), isNull(schema.files.deletedAt)) : and(isNull(schema.files.projectId), isNull(schema.files.deletedAt));
   return c.json(await db.select().from(schema.files).where(where).orderBy(asc(schema.files.path), asc(schema.files.name)));
 });
 apiRoutes.get('/files/:id/versions', async (c) => {
@@ -417,7 +434,7 @@ apiRoutes.post('/folders', async (c) => {
 });
 
 async function listFolders(projectId: string | undefined) {
-  const where = projectId && UUID_RE.test(projectId) ? eq(schema.folders.projectId, projectId) : undefined;
+  const where = projectId && UUID_RE.test(projectId) ? eq(schema.folders.projectId, projectId) : isNull(schema.folders.projectId);
   return db.select().from(schema.folders).where(where).orderBy(asc(schema.folders.path));
 }
 apiRoutes.get('/folders', async (c) => c.json(await listFolders(c.req.query('projectId'))));
@@ -513,7 +530,7 @@ apiRoutes.delete('/knowledge-bases/:id', async (c) => {
 /** Ingest pre-chunked content ({ chunks }) or raw text ({ sourceName, text }) which is chunked server-side. */
 const ingest = async (c: Context) => {
   const kbId = idParam(c);
-  const [kb] = await db.select({ id: schema.knowledgeBases.id }).from(schema.knowledgeBases).where(eq(schema.knowledgeBases.id, kbId));
+  const [kb] = await db.select({ id: schema.knowledgeBases.id, projectId: schema.knowledgeBases.projectId }).from(schema.knowledgeBases).where(eq(schema.knowledgeBases.id, kbId));
   if (!kb) throw new HttpError(404, 'knowledge base not found');
   const b = await body(
     c,
@@ -521,8 +538,21 @@ const ingest = async (c: Context) => {
       chunks: z.array(z.object({ sourceName: z.string().max(500).default('untitled'), content: z.string().min(1).max(100_000), chunkIndex: z.number().int().optional(), tokens: z.number().int().optional() })).max(5000).optional(),
       sourceName: z.string().max(500).optional(),
       text: z.string().max(20_000_000).optional(),
+      /** ingest a text file from the knowledge base's own file space */
+      fileId: zUuidOrNull,
     }),
   );
+  if (b.fileId) {
+    const [f] = await db.select().from(schema.files).where(and(eq(schema.files.id, b.fileId), isNull(schema.files.deletedAt)));
+    if (!f) throw new HttpError(404, 'file not found');
+    if ((f.projectId ?? null) !== (kb.projectId ?? null)) throw new HttpError(403, "file is not in this knowledge base's file space");
+    const { getObject } = await import('../storage/storage.js');
+    const { body: bytes } = await getObject(f.key, 20_000_000);
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    if (/\u0000/.test(text.slice(0, 4000))) throw new HttpError(422, 'only text files can be added (txt, md, csv, json, html, code…)');
+    b.text = text;
+    b.sourceName = b.sourceName || (f.path ? `${f.path}/${f.name}` : f.name);
+  }
   const chunks = b.chunks ?? (b.text ? chunkText(b.text).map((content, i) => ({ sourceName: b.sourceName ?? 'untitled', content, chunkIndex: i })) : []);
   if (!chunks.length) throw new HttpError(400, 'chunks or text required');
   return c.json(await ingestChunks(kbId, chunks), 201);
@@ -581,26 +611,39 @@ apiRoutes.delete('/memories/:id', async (c) => {
 
 // ── skills ───────────────────────────────────────────────────────────────────
 apiRoutes.get('/skills', async (c) =>
-  c.json(await db.select({ id: schema.skills.id, name: schema.skills.name, description: schema.skills.description, updatedAt: schema.skills.updatedAt }).from(schema.skills).orderBy(asc(schema.skills.name))),
+  c.json(
+    await db
+      .select({ id: schema.skills.id, name: schema.skills.name, description: schema.skills.description, agentIds: schema.skills.agentIds, models: schema.skills.models, updatedAt: schema.skills.updatedAt })
+      .from(schema.skills)
+      .orderBy(asc(schema.skills.name)),
+  ),
 );
+apiRoutes.get('/skills/:name', async (c) => {
+  const [skill] = await db.select().from(schema.skills).where(eq(schema.skills.name, c.req.param('name')));
+  if (!skill) throw new HttpError(404, 'skill not found');
+  return c.json({ name: skill.name, description: skill.description, skillMd: skill.skillMd, agentIds: skill.agentIds, models: skill.models, files: Object.keys((skill.files ?? {}) as object) });
+});
 const saveSkill = async (c: Context) => {
-  const b = await body(c, z.object({ name: z.string().min(1).max(64), skillMd: z.string().max(500_000).optional(), description: z.string().max(2000).optional(), files: z.unknown().optional() }));
-  const name = (() => {
-    try {
-      return validateSkillName(b.name);
-    } catch (e) {
-      throw new HttpError(400, (e as Error).message);
-    }
-  })();
-  const md = b.skillMd ?? `---\nname: ${name}\ndescription: ${JSON.stringify(b.description ?? '')}\n---\n`;
-  let files: Record<string, string> | undefined;
+  const b = await body(
+    c,
+    z.object({
+      name: z.string().min(1).max(64),
+      skillMd: z.string().max(500_000).optional(),
+      description: z.string().max(2000).optional(),
+      files: z.unknown().optional(),
+      agentIds: z.array(z.string().uuid()).max(200).optional(),
+      models: z.array(z.string().min(1).max(200)).max(200).optional(),
+    }),
+  );
   try {
-    files = b.files === undefined ? undefined : validateSkillFiles(b.files);
+    const name = validateSkillName(b.name);
+    const md = b.skillMd ?? `---\nname: ${name}\ndescription: ${JSON.stringify(b.description ?? '')}\n---\n`;
+    const files = b.files === undefined ? undefined : validateSkillFiles(b.files);
+    await upsertSkill(name, md, files, { agentIds: b.agentIds, models: b.models });
+    return c.json({ ok: true, name });
   } catch (e) {
     throw new HttpError(400, (e as Error).message);
   }
-  await upsertSkill(name, md, files);
-  return c.json({ ok: true, name });
 };
 apiRoutes.put('/skills', saveSkill);
 apiRoutes.post('/skills', saveSkill);

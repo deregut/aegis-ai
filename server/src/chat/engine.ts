@@ -340,7 +340,7 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
   if (agent?.instructions) systemParts.push(`You are the agent "${agent.name}".\n${agent.instructions}`);
   systemParts.push(`Current time: ${new Date().toISOString()}. Permission mode: ${mode}.`);
   try {
-    const idx = await skillIndex();
+    const idx = await skillIndex({ agentId: agent?.id ?? null, model: runtime.model });
     if (idx) systemParts.push(idx);
   } catch (e) {
     logger.warn({ err: e }, 'skill index failed');
@@ -487,6 +487,7 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
         projectId: conv.projectId,
         conversationId,
         agentId: agent?.id ?? null,
+        model: runtime.model,
         mode,
         depth: input.depth ?? 0,
         callChain: input.callChain ?? (agent ? [agent.id] : []),

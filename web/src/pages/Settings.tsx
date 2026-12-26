@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Button, Card, Input, Select } from '../components/ui';
+import { Button, Card, Input, PageHeader, Select } from '../components/ui';
 import { ChatProviders, SingleService, allChatModels, type ChatProviderRow } from './ProviderSettings';
 
 interface Secret { id: string; name: string; allowedDomains: string[] }
@@ -79,7 +79,7 @@ export default function SettingsPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.settings')}</h2>
+      <PageHeader title={t('nav.settings')}>Models, search and image services, permissions for outside clients, and your account.</PageHeader>
       <ChatProviders onChanged={setChatList} />
       <SingleService kind="embedding" />
       <SingleService kind="rerank" />

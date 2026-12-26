@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 — usability pass
+
+- Settings: chat providers have no built-in vendors (API format + your Base URL + key), several models per provider, Fetch models with real errors, Test, per-provider save/delete; one embedding and one rerank service with Test; keys typed directly and stored encrypted.
+- Agents page (create/edit, model, project, permissions); chat agent picker only when agents exist; deep links from Projects/Agents into Chat.
+- Projects show their chats/files/knowledge bases and open a new chat or their files.
+- Files: one file space per project plus General, stored under `files/<project|general>/…`; the assistant can only read/write the current chat's space; folders, breadcrumbs, rename/delete.
+- Knowledge bases: shared (all chats) or per project; `kb_search` only sees the chat's project and shared bases; add content straight from Files.
+- Skills: Agent Skills format enforced (name, description ≤1024, matching front matter), form editor + raw SKILL.md + import, limit a skill to agents and/or models.
+- Search: Tavily, Serper, Jina, SearXNG. Every page explains what it is for and shows an empty state; deletes ask first; grouped navigation.
+
 ## 1.1.0 — review fixes
 
 ### Security

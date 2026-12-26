@@ -66,3 +66,21 @@ export function Stat({ label, value }: { label: string; value: string }) {
     </div>
   );
 }
+
+/** Page title plus one line saying what the page is for. */
+export function PageHeader({ title, children, actions }: { title: string; children?: ReactNode; actions?: ReactNode }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, marginBottom: 16 }}>
+      <div style={{ flex: 1 }}>
+        <h2 style={{ margin: 0 }}>{title}</h2>
+        {children && <div style={{ fontSize: 13, color: '#9ca3af', marginTop: 4, maxWidth: 760, lineHeight: 1.5 }}>{children}</div>}
+      </div>
+      {actions && <div style={{ display: 'flex', gap: 8 }}>{actions}</div>}
+    </div>
+  );
+}
+
+/** Shown when a list has nothing in it yet: what goes here and how to add it. */
+export function Empty({ children }: { children: ReactNode }) {
+  return <div style={{ border: '1px dashed #1f2937', borderRadius: 10, padding: 20, color: '#6b7280', fontSize: 14, textAlign: 'center', marginBottom: 16 }}>{children}</div>;
+}

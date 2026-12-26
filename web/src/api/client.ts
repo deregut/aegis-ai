@@ -102,7 +102,7 @@ export async function uploadFile(file: File, opts: { projectId?: string | null; 
   const contentType = file.type || 'application/octet-stream';
   const { url, key } = await api<{ url: string; key: string }>('/files/presign', {
     method: 'POST',
-    body: JSON.stringify({ filename: file.name, contentType }),
+    body: JSON.stringify({ filename: file.name, contentType, projectId: opts.projectId || null }),
   });
   const put = await fetch(url, { method: 'PUT', body: file, headers: { 'Content-Type': contentType } });
   if (!put.ok) throw new Error(`upload to storage failed (HTTP ${put.status}); check the bucket CORS policy`);

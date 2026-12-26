@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, apiDownload } from '../api/client';
 import { t } from '../i18n';
-import { Button, Card } from '../components/ui';
+import { Button, Card, PageHeader, Empty } from '../components/ui';
 
 interface B { id: string; createdAt: string; size?: number; status: string }
 
@@ -28,12 +28,15 @@ export default function BackupPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.backup')}</h2>
+      <PageHeader title={t('nav.backup')}>
+        Snapshot all your data (chats, projects, settings, memories, file records) and restore it later. File contents stay in object storage and are not copied.
+      </PageHeader>
       <Button onClick={create} disabled={busy} style={{ marginBottom: 16 }}>{busy ? t('common.loading') : t('backup.create')}</Button>
       <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12 }}>
         Backups contain all data; secrets stay encrypted and can only be restored with the same ENCRYPTION_KEY. Restore replaces everything atomically: if anything fails, nothing changes.
       </div>
       {msg && <div style={{ color: msg.startsWith('Error') ? '#f87171' : '#4ade80', marginBottom: 12 }}>{msg}</div>}
+      {!backups.length && <Empty>No backups yet.</Empty>}
       {backups.map((b) => (
         <Card key={b.id} title={new Date(b.createdAt).toLocaleString()}
           actions={

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Button, Card, Input, Select, Stat, Textarea } from '../components/ui';
+import { Button, Card, Empty, Input, PageHeader, Select, Stat } from '../components/ui';
 import { ApprovalItem, type Approval } from '../components/Approvals';
 
 interface Agent { id: string; name: string; instructions: string; model?: string | null; permissionMode: string; enabled: boolean; projectId?: string | null }
@@ -16,7 +17,6 @@ export default function ConsolePage() {
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [chats, setChats] = useState<GroupChat[]>([]);
   const [err, setErr] = useState('');
-  const [agentForm, setAgentForm] = useState({ name: '', instructions: '', model: '', permissionMode: 'smart' });
   const [taskForm, setTaskForm] = useState({ agentId: '', description: '' });
   const [chatForm, setChatForm] = useState({ name: '', mode: 'round_robin', agentIds: [] as string[] });
   const [openChat, setOpenChat] = useState<GroupChat | null>(null);
@@ -41,10 +41,6 @@ export default function ConsolePage() {
     setBusy(true);
     try { await f(); } catch (e: any) { setErr(e.message); } finally { setBusy(false); load(); }
   };
-  const createAgent = () => guard(async () => {
-    await api('/agents', { method: 'POST', body: JSON.stringify({ ...agentForm, model: agentForm.model || null }) });
-    setAgentForm({ name: '', instructions: '', model: '', permissionMode: 'smart' });
-  });
   const dispatch = () => guard(async () => {
     await api('/tasks', { method: 'POST', body: JSON.stringify(taskForm) });
     setTaskForm({ ...taskForm, description: '' });
@@ -72,7 +68,9 @@ export default function ConsolePage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.console')}</h2>
+      <PageHeader title={t('nav.console')}>
+        Hand work to agents in the background (tasks), or let several agents discuss a topic together (group chats). Risky actions they want to take wait here for your approval.
+      </PageHeader>
       <div style={{ display: 'flex', gap: 12, marginBottom: 20 }}>
         <Stat label={t('console.agents')} value={String(agents.length)} />
         <Stat label={t('console.tasks')} value={String(taskTotal)} />
@@ -84,31 +82,11 @@ export default function ConsolePage() {
         {approvals.length ? approvals.map((a) => <ApprovalItem key={a.id} a={a} onDone={load} />) : <div style={{ color: '#6b7280', fontSize: 14 }}>No pending approvals.</div>}
       </Card>
 
-      <Card title={t('console.agents')}>
-        <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <Input placeholder="name" value={agentForm.name} onChange={(e) => setAgentForm({ ...agentForm, name: e.target.value })} />
-            <Input placeholder="model (optional)" value={agentForm.model} onChange={(e) => setAgentForm({ ...agentForm, model: e.target.value })} />
-            <Select value={agentForm.permissionMode} onChange={(e) => setAgentForm({ ...agentForm, permissionMode: e.target.value })} style={{ width: 160 }}>
-              <option value="readonly">readonly</option>
-              <option value="smart">smart</option>
-              <option value="root">root</option>
-            </Select>
-          </div>
-          <Textarea placeholder="instructions" value={agentForm.instructions} onChange={(e) => setAgentForm({ ...agentForm, instructions: e.target.value })} />
-          <Button onClick={createAgent} disabled={busy || !agentForm.name.trim()}>{t('console.newAgent')}</Button>
-        </div>
-        {agents.map((a) => (
-          <div key={a.id} style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: '#cbd5e1', borderTop: '1px solid #1f2937', padding: '6px 0' }}>
-            <strong style={{ width: 160 }}>{a.name}</strong>
-            <span style={{ flex: 1, color: '#9ca3af', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.instructions || '—'}</span>
-            <span style={{ color: '#6b7280' }}>{a.permissionMode}{a.model ? ` · ${a.model}` : ''}</span>
-            <Button variant="ghost" onClick={() => guard(() => api(`/agents/${a.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !a.enabled }) }))}>{a.enabled ? 'enabled' : 'disabled'}</Button>
-            <Button variant="danger" onClick={() => confirm(`Delete agent ${a.name}?`) && guard(() => api(`/agents/${a.id}`, { method: 'DELETE' }))}>{t('common.delete')}</Button>
-          </div>
-        ))}
-      </Card>
-
+      {!agents.length && (
+        <Empty>
+          Tasks and group chats are run by agents, and you have none yet. <Link to="/agents" style={{ color: '#a5b4fc' }}>Create an agent</Link> first.
+        </Empty>
+      )}
       <Card title={t('console.tasks')} actions={<Button variant="ghost" onClick={() => guard(() => api('/tasks/run', { method: 'POST', body: '{}' }))}>Run queued now</Button>}>
         <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
           <Select value={taskForm.agentId} onChange={(e) => setTaskForm({ ...taskForm, agentId: e.target.value })} style={{ width: 200 }}>
@@ -118,6 +96,7 @@ export default function ConsolePage() {
           <Input placeholder="task description" value={taskForm.description} onChange={(e) => setTaskForm({ ...taskForm, description: e.target.value })} />
           <Button onClick={dispatch} disabled={busy || !taskForm.agentId || !taskForm.description.trim()}>{t('console.dispatch')}</Button>
         </div>
+        {!tasks.length && <div style={{ color: '#6b7280', fontSize: 13 }}>No tasks yet. Pick an agent, describe the job and press Dispatch — it runs in the background and the result shows here.</div>}
         {tasks.map((tk) => (
           <div key={tk.id} style={{ fontSize: 13, color: '#cbd5e1', borderTop: '1px solid #1f2937', padding: '6px 0' }}>
             <div style={{ display: 'flex', gap: 8 }}>
@@ -147,6 +126,7 @@ export default function ConsolePage() {
           ))}
           <Button onClick={createChat} disabled={busy || !chatForm.name || !chatForm.agentIds.length}>{t('console.newGroupChat')}</Button>
         </div>
+        {!chats.length && <div style={{ color: '#6b7280', fontSize: 13 }}>No group chats yet. Name one, tick two or more agents and create it; then post a message and press Next speaker.</div>}
         {chats.map((c) => (
           <div key={c.id} style={{ borderTop: '1px solid #1f2937', padding: '6px 0' }}>
             <Button variant="ghost" onClick={() => (openChat?.id === c.id ? setOpenChat(null) : openGroup(c))}>{c.name} · {c.mode} · {c.agentIds.map(name).join(', ')}</Button>

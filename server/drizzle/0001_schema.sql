@@ -154,6 +154,8 @@ CREATE TABLE IF NOT EXISTS skills (
   base_path text NOT NULL,
   skill_md text NOT NULL DEFAULT '',
   files jsonb NOT NULL DEFAULT '{}',
+  agent_ids text[] NOT NULL DEFAULT '{}',
+  models text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -334,6 +336,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS compressed_before integer NOT NULL DEFAULT 0;
 ALTER TABLE owners ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_name text;
+ALTER TABLE skills ADD COLUMN IF NOT EXISTS agent_ids text[] NOT NULL DEFAULT '{}';
+ALTER TABLE skills ADD COLUMN IF NOT EXISTS models text[] NOT NULL DEFAULT '{}';
 ALTER TABLE approvals ADD COLUMN IF NOT EXISTS project_id uuid;
 ALTER TABLE approvals ADD COLUMN IF NOT EXISTS conversation_id uuid;
 ALTER TABLE approvals ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'tool';

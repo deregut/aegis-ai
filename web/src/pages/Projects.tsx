@@ -1,26 +1,47 @@
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
-import { t } from '../i18n';
-import { Button, Input, Card, Select, Textarea } from '../components/ui';
+import { Button, Card, Empty, Input, PageHeader, Select, Textarea } from '../components/ui';
+import { ModelSelect } from '../components/ModelSelect';
 
-interface Project { id: string; name: string; instructions?: string | null; defaultModel?: string | null; permissionMode: string }
-const empty = { name: '', instructions: '', defaultModel: '', permissionMode: 'smart' };
+interface Project {
+  id: string;
+  name: string;
+  instructions?: string | null;
+  defaultModel?: string | null;
+  permissionMode: string;
+  conversationCount?: number;
+  fileCount?: number;
+  kbCount?: number;
+}
+const blank = { name: '', instructions: '', defaultModel: '', permissionMode: 'smart' };
+const MODES: Record<string, string> = {
+  readonly: 'Read-only — tools can look things up, never change anything',
+  smart: 'Smart — risky actions wait for your approval',
+  root: 'Full access — every tool runs without asking',
+};
 
 export default function ProjectsPage() {
+  const nav = useNavigate();
   const [items, setItems] = useState<Project[]>([]);
-  const [editing, setEditing] = useState<Project | null>(null);
-  const [form, setForm] = useState(empty);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [form, setForm] = useState(blank);
   const [err, setErr] = useState('');
 
   const load = () => api<Project[]>('/projects').then(setItems).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, []);
 
+  const startEdit = (p?: Project) => {
+    setErr('');
+    setEditing(p ? p.id : 'new');
+    setForm(p ? { name: p.name, instructions: p.instructions ?? '', defaultModel: p.defaultModel ?? '', permissionMode: p.permissionMode } : blank);
+  };
   const save = async () => {
     setErr('');
-    const body = { ...form, defaultModel: form.defaultModel.trim() || null };
+    const body = { ...form, name: form.name.trim(), defaultModel: form.defaultModel || null };
     try {
-      if (editing?.id) await api(`/projects/${editing.id}`, { method: 'PATCH', body: JSON.stringify(body) });
-      else await api('/projects', { method: 'POST', body: JSON.stringify(body) });
+      if (editing === 'new') await api('/projects', { method: 'POST', body: JSON.stringify(body) });
+      else await api(`/projects/${editing}`, { method: 'PATCH', body: JSON.stringify(body) });
       setEditing(null);
       load();
     } catch (e: any) {
@@ -30,40 +51,66 @@ export default function ProjectsPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>{t('nav.projects')}</h2>
-      <Button onClick={() => { setForm(empty); setEditing({} as Project); }} style={{ marginBottom: 16 }}>{t('projects.new')}</Button>
-      {err && <div style={{ color: '#f87171', marginBottom: 8 }}>{err}</div>}
+      <PageHeader title="Projects" actions={!editing && <Button onClick={() => startEdit()}>New project</Button>}>
+        A project groups related chats, files and knowledge bases. Its instructions are added to every chat in it, and its own memories and files stay separate from your other work.
+      </PageHeader>
       {editing && (
-        <Card title={editing.id ? 'Edit project' : t('projects.new')}>
-          <div style={{ display: 'grid', gap: 12 }}>
-            <Input placeholder={t('projects.name')} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-            <Textarea placeholder={t('projects.instructions')} value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} />
-            <Input placeholder={`${t('projects.defaultModel')} (optional)`} value={form.defaultModel} onChange={(e) => setForm({ ...form, defaultModel: e.target.value })} />
-            <Select value={form.permissionMode} onChange={(e) => setForm({ ...form, permissionMode: e.target.value })}>
-              <option value="readonly">{t('projects.permission.readonly')}</option>
-              <option value="smart">{t('projects.permission.smart')}</option>
-              <option value="root">{t('projects.permission.root')}</option>
-            </Select>
+        <Card title={editing === 'new' ? 'New project' : 'Edit project'}>
+          <div style={{ display: 'grid', gap: 10, maxWidth: 760 }}>
+            <label style={lbl}>Name<Input placeholder="e.g. Website redesign" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
+            <label style={lbl}>
+              Instructions
+              <Textarea placeholder="Background the assistant should always know in this project: goals, conventions, tone…" value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} style={{ minHeight: 120 }} />
+            </label>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <label style={lbl}>Default model<ModelSelect value={form.defaultModel} onChange={(v) => setForm({ ...form, defaultModel: v })} defaultLabel="global default" /></label>
+              <label style={lbl}>
+                Permissions
+                <Select value={form.permissionMode} onChange={(e) => setForm({ ...form, permissionMode: e.target.value })}>
+                  {Object.entries(MODES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                </Select>
+              </label>
+            </div>
+            {err && <div style={{ color: '#f87171', fontSize: 13 }}>{err}</div>}
             <div style={{ display: 'flex', gap: 8 }}>
-              <Button onClick={save} disabled={!form.name.trim()}>{t('common.save')}</Button>
-              <Button variant="ghost" onClick={() => setEditing(null)}>{t('common.cancel')}</Button>
+              <Button onClick={save} disabled={!form.name.trim()}>Save</Button>
+              <Button variant="ghost" onClick={() => setEditing(null)}>Cancel</Button>
             </div>
           </div>
         </Card>
       )}
+      {!items.length && !editing && <Empty>No projects yet. Chats work fine without one; create a project when a piece of work needs its own instructions, files and memory.</Empty>}
       {items.map((p) => (
-        <Card key={p.id} title={p.name}
+        <Card
+          key={p.id}
+          title={p.name}
           actions={
             <>
-              <Button variant="ghost" onClick={() => { setEditing(p); setForm({ name: p.name, instructions: p.instructions ?? '', defaultModel: p.defaultModel ?? '', permissionMode: p.permissionMode }); }}>Edit</Button>
-              <Button variant="danger" onClick={async () => { if (confirm(`Delete project "${p.name}"?`)) { await api(`/projects/${p.id}`, { method: 'DELETE' }); load(); } }}>{t('common.delete')}</Button>
+              <Button onClick={() => nav(`/chat?project=${p.id}`)}>New chat</Button>
+              <Button variant="ghost" onClick={() => nav(`/files?project=${p.id}`)}>Files</Button>
+              <Button variant="ghost" onClick={() => startEdit(p)} disabled={!!editing}>Edit</Button>
+              <Button
+                variant="danger"
+                onClick={async () => {
+                  if (confirm(`Delete project "${p.name}"? Its chats are kept, its files move to the General file space, and its knowledge bases are deleted.`)) {
+                    await api(`/projects/${p.id}`, { method: 'DELETE' });
+                    load();
+                  }
+                }}
+              >
+                Delete
+              </Button>
             </>
           }
         >
-          <div style={{ fontSize: 13, color: '#9ca3af', whiteSpace: 'pre-wrap' }}>{p.instructions || '—'}</div>
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>mode: {p.permissionMode}{p.defaultModel ? ` · model: ${p.defaultModel}` : ''}</div>
+          <div style={{ fontSize: 13, color: '#9ca3af', whiteSpace: 'pre-wrap', maxHeight: 72, overflow: 'hidden' }}>{p.instructions || 'No instructions.'}</div>
+          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>
+            {p.conversationCount ?? 0} chats · {p.fileCount ?? 0} files · {p.kbCount ?? 0} knowledge bases · {MODES[p.permissionMode]?.split(' —')[0] ?? p.permissionMode} · {p.defaultModel || 'global default model'}
+          </div>
         </Card>
       ))}
     </div>
   );
 }
+
+const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: '#9ca3af' };
