@@ -189,7 +189,7 @@ export default function SettingsPage() {
     else await api('/secrets', { method: 'POST', body: JSON.stringify({ name, value, kind: 'api_key', allowedDomains: [host] }) });
     return name;
   };
-  const SEARCH_HOSTS: Record<string, string> = { tavily: 'api.tavily.com', brave: 'api.search.brave.com', serper: 'google.serper.dev' };
+  const SEARCH_HOSTS: Record<string, string> = { tavily: 'api.tavily.com', serper: 'google.serper.dev' };
 
   const saveGeneral = async () => {
     setMsg('');
@@ -248,7 +248,6 @@ export default function SettingsPage() {
               <Select value={s.search_provider?.provider ?? ''} onChange={(e) => setS({ ...s, search_provider: { ...(s.search_provider ?? {}), provider: e.target.value } })}>
                 <option value="">disabled</option>
                 <option value="tavily">Tavily</option>
-                <option value="brave">Brave Search</option>
                 <option value="serper">Serper (Google)</option>
               </Select>
               <Input type="password" autoComplete="off" placeholder={s.search_provider?.vaultSecret ? '••••••••  (saved, leave empty to keep)' : 'API key'} value={searchKey} onChange={(e) => setSearchKey(e.target.value)} />

@@ -77,9 +77,9 @@ registerTool({
   },
 });
 
-/** settings key `search_provider`: { provider: 'tavily' | 'brave' | 'serper', vaultSecret: '<secret name or id>' } */
+/** settings key `search_provider`: { provider: 'tavily' | 'serper', vaultSecret: '<secret name or id>' } */
 interface SearchConfig {
-  provider: 'tavily' | 'brave' | 'serper';
+  provider: 'tavily' | 'serper';
   vaultSecret: string;
 }
 
@@ -102,17 +102,6 @@ async function search(cfg: SearchConfig, q: string, max: number, signal?: AbortS
     if (!res.ok) throw new Error(`tavily HTTP ${res.status}`);
     const j: any = await res.json();
     return (j.results ?? []).map((r: any) => ({ title: r.title, url: r.url, snippet: r.content ?? '' }));
-  }
-  if (cfg.provider === 'brave') {
-    const key = await resolveSecretRef(cfg.vaultSecret, 'api.search.brave.com');
-    if (!key) throw new Error('search key not found or not bound to api.search.brave.com');
-    const res = await fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=${max}`, {
-      headers: { accept: 'application/json', 'x-subscription-token': key },
-      signal,
-    });
-    if (!res.ok) throw new Error(`brave HTTP ${res.status}`);
-    const j: any = await res.json();
-    return (j.web?.results ?? []).map((r: any) => ({ title: r.title, url: r.url, snippet: stripHtml(r.description ?? '') }));
   }
   if (cfg.provider === 'serper') {
     const key = await resolveSecretRef(cfg.vaultSecret, 'google.serper.dev');
@@ -152,7 +141,7 @@ registerTool({
       return {
         ok: false,
         isError: true,
-        content: 'Web search is not configured. In Settings choose a search provider (Tavily, Brave or Serper) and the vault secret holding its API key.',
+        content: 'Web search is not configured. In Settings choose a search provider (Tavily or Serper) and enter its API key.',
       };
     }
     try {
