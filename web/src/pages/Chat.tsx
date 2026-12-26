@@ -3,6 +3,8 @@ import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { api, apiDownload, apiUrl, readEvents } from '../api/client';
 import { t } from '../i18n';
 import { Button, Select, Textarea } from '../components/ui';
+import { useMobile, usePersistedFlag } from '../components/useMobile';
+import { iconBtn } from '../components/Layout';
 import MdInner from '../components/MdInner';
 import { ToolCard, type ToolCallState } from '../components/ToolCard';
 import { ApprovalItem, type Approval } from '../components/Approvals';
@@ -63,6 +65,13 @@ function chainTo(leaf: string | null, all: Msg[]): Msg[] {
 export default function ChatPage() {
   const { conversationId: routeId } = useParams();
   const nav = useNavigate();
+  const mobile = useMobile();
+  const [deskList, setDeskList] = usePersistedFlag('aegis.chats.open', true);
+  const [mobileList, setMobileList] = useState(false);
+  const listOpen = mobile ? mobileList : deskList;
+  const setListOpen = (v: boolean) => (mobile ? setMobileList(v) : setDeskList(v));
+  const [optsOpen, setOptsOpen] = useState(false);
+  const sel: React.CSSProperties = mobile ? { flex: '1 1 100%' } : { width: 190 };
   const [search] = useSearchParams();
   const [convos, setConvos] = useState<Conv[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -273,16 +282,36 @@ export default function ChatPage() {
   const visible = chain.filter((m) => m.role !== 'tool');
   const lastAssistant = [...visible].reverse().find((m) => m.role === 'assistant');
 
+  const pick = (path: string) => {
+    nav(path);
+    if (mobile) setListOpen(false);
+  };
+
   return (
-    <div style={{ display: 'flex', height: '100%', gap: 16 }}>
-      <aside style={{ width: 260, borderRight: '1px solid #1f2937', paddingRight: 16, overflowY: 'auto' }}>
-        <Button variant="ghost" onClick={() => nav('/chat')} style={{ width: '100%', marginBottom: 10 }}>
-          {t('chat.newConversation')}
-        </Button>
+    <div style={{ display: 'flex', height: '100%', gap: mobile ? 0 : 16, position: 'relative' }}>
+      {listOpen && mobile && <div onClick={() => setListOpen(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 30 }} />}
+      {listOpen && (
+      <aside
+        style={{
+          width: 260,
+          borderRight: '1px solid #1f2937',
+          paddingRight: 16,
+          overflowY: 'auto',
+          flexShrink: 0,
+          ...(mobile ? { position: 'fixed', top: 0, bottom: 0, left: 0, zIndex: 40, width: '82vw', maxWidth: 320, background: '#0b1220', padding: 12, boxShadow: '0 0 40px rgba(0,0,0,0.6)' } : {}),
+        }}
+      >
+        <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+          <Button variant="ghost" onClick={() => pick('/chat')} style={{ flex: 1 }}>
+            {t('chat.newConversation')}
+          </Button>
+          <button onClick={() => setListOpen(false)} style={iconBtn} title="Hide chats" aria-label="Hide chats">{mobile ? '✕' : '«'}</button>
+        </div>
+        {!convos.length && <div style={{ fontSize: 13, color: '#6b7280', padding: '4px 10px' }}>No chats yet.</div>}
         {convos.map((c) => (
           <div
             key={c.id}
-            onClick={() => nav(`/chat/${c.id}`)}
+            onClick={() => pick(`/chat/${c.id}`)}
             style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 10px', borderRadius: 8, cursor: 'pointer', background: c.id === routeId ? '#1f2937' : 'transparent', marginBottom: 4, fontSize: 13, color: '#d1d5db' }}
           >
             <span style={{ flex: 1, minWidth: 0 }}>
@@ -293,10 +322,18 @@ export default function ChatPage() {
           </div>
         ))}
       </aside>
+      )}
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
         <div style={{ display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          {!listOpen && (
+            <button onClick={() => setListOpen(true)} style={iconBtn} title="Show chats" aria-label="Show chats">Chats</button>
+          )}
+          {mobile && (
+            <button onClick={() => setOptsOpen(!optsOpen)} style={iconBtn} title="Chat options">{optsOpen ? 'Hide options' : 'Options'}</button>
+          )}
+          {(!mobile || optsOpen) && (<>
           {!routeId ? (
-            <Select value={newProjectId} onChange={(e) => setNewProjectId(e.target.value)} style={{ width: 180 }} title="Project for the new chat">
+            <Select value={newProjectId} onChange={(e) => setNewProjectId(e.target.value)} style={{ ...sel }} title="Project for the new chat">
               <option value="">No project</option>
               {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </Select>
@@ -307,27 +344,28 @@ export default function ChatPage() {
               return pname ? <span style={{ fontSize: 13, color: '#9ca3af' }}>Project: {pname}</span> : null;
             })()
           )}
-          <Select value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 200 }} title="Model">
+          <Select value={model} onChange={(e) => setModel(e.target.value)} style={{ ...sel }} title="Model">
             <option value="">{modelOptions.length ? 'default model' : 'no model configured'}</option>
             {modelOptions.map((m) => <option key={m} value={m}>{m}</option>)}
           </Select>
-          <Select value={mode} onChange={(e) => setMode(e.target.value)} style={{ width: 190 }} title="Permissions for this turn">
+          <Select value={mode} onChange={(e) => setMode(e.target.value)} style={{ ...sel }} title="Permissions for this turn">
             <option value="">permissions: default</option>
             <option value="readonly">read-only</option>
             <option value="smart">smart (approve risky tools)</option>
             <option value="root">full access (no approvals)</option>
           </Select>
           {agents.length > 0 && (
-            <Select value={agentId} onChange={(e) => setAgentId(e.target.value)} style={{ width: 180 }} title="Agent">
+            <Select value={agentId} onChange={(e) => setAgentId(e.target.value)} style={{ ...sel }} title="Agent">
               <option value="">default assistant</option>
               {agents.filter((a) => a.enabled !== false).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
             </Select>
           )}
           {routeId && (
-            <Button variant="ghost" onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)} style={{ marginLeft: 'auto' }}>
+            <Button variant="ghost" onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)} style={{ marginLeft: mobile ? 0 : 'auto' }}>
               {t('chat.exportMarkdown')}
             </Button>
           )}
+          </>)}
         </div>
         <div style={{ flex: 1, overflowY: 'auto', padding: '8px 4px' }}>
           {!routeId && !visible.length && (

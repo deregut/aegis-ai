@@ -49,9 +49,9 @@ export function Button({ children, variant = 'primary', ...props }: ButtonHTMLAt
 export function Card({ title, children, actions }: { title?: string; children: ReactNode; actions?: ReactNode }) {
   return (
     <div style={{ border: '1px solid #1f2937', borderRadius: 12, background: '#111827', padding: 16, marginBottom: 16 }}>
-      <div style={{ display: 'flex', alignItems: 'center', marginBottom: title ? 12 : 0 }}>
-        {title && <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: '#f1f5f9' }}>{title}</h3>}
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>{actions}</div>
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: title ? 12 : 0 }}>
+        {title && <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: '#f1f5f9', minWidth: 0, overflowWrap: 'anywhere' }}>{title}</h3>}
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' }}>{actions}</div>
       </div>
       {children}
     </div>
@@ -70,12 +70,12 @@ export function Stat({ label, value }: { label: string; value: string }) {
 /** Page title plus one line saying what the page is for. */
 export function PageHeader({ title, children, actions }: { title: string; children?: ReactNode; actions?: ReactNode }) {
   return (
-    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, marginBottom: 16 }}>
-      <div style={{ flex: 1 }}>
+    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
+      <div style={{ flex: '1 1 260px' }}>
         <h2 style={{ margin: 0 }}>{title}</h2>
         {children && <div style={{ fontSize: 13, color: '#9ca3af', marginTop: 4, maxWidth: 760, lineHeight: 1.5 }}>{children}</div>}
       </div>
-      {actions && <div style={{ display: 'flex', gap: 8 }}>{actions}</div>}
+      {actions && <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>{actions}</div>}
     </div>
   );
 }

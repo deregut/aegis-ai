@@ -20,3 +20,11 @@
 .hljs-title, .hljs-section, .hljs-function .hljs-title { color: #82aaff; }
 .hljs-type, .hljs-class .hljs-title { color: #ffcb6b; }
 .hljs-meta, .hljs-variable { color: #89ddff; }
+
+/* ── phones: stack multi-column forms, let toolbars and rows wrap ───────── */
+@media (max-width: 820px) {
+  [style*="grid-template-columns"] { grid-template-columns: 1fr !important; }
+  h2 { font-size: 20px; }
+  input, select, textarea { font-size: 16px !important; max-width: 100%; } /* no iOS zoom on focus */
+  main > div { max-width: 100%; }
+}
