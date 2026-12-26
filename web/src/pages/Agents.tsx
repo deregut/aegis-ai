@@ -4,9 +4,10 @@ import { api } from '../api/client';
 import { Button, Card, Empty, Input, PageHeader, Select, Textarea } from '../components/ui';
 import { ModelSelect } from '../components/ModelSelect';
 
-interface Agent { id: string; name: string; instructions: string; model?: string | null; permissionMode: string; enabled: boolean; projectId?: string | null }
+interface Agent { id: string; name: string; instructions: string; model?: string | null; permissionMode: string; enabled: boolean; projectId?: string | null; temperature?: number | null; topP?: number | null; maxTokens?: number | null; preset?: string | null }
 interface Project { id: string; name: string }
-const blank = { name: '', instructions: '', model: '', permissionMode: 'smart', projectId: '' };
+const blank = { name: '', instructions: '', model: '', permissionMode: 'smart', projectId: '', temperature: '', topP: '', maxTokens: '' };
+const num = (v: string) => (v.trim() === '' ? null : Number(v));
 const MODES: Record<string, string> = {
   readonly: 'Read-only — can look things up, never changes anything',
   smart: 'Smart — asks you before risky actions',
@@ -30,11 +31,19 @@ export default function AgentsPage() {
   const startEdit = (a?: Agent) => {
     setErr('');
     setEditing(a ? a.id : 'new');
-    setForm(a ? { name: a.name, instructions: a.instructions, model: a.model ?? '', permissionMode: a.permissionMode, projectId: a.projectId ?? '' } : blank);
+    setForm(
+      a
+        ? { name: a.name, instructions: a.instructions, model: a.model ?? '', permissionMode: a.permissionMode, projectId: a.projectId ?? '', temperature: a.temperature?.toString() ?? '', topP: a.topP?.toString() ?? '', maxTokens: a.maxTokens?.toString() ?? '' }
+        : blank,
+    );
   };
   const save = async () => {
     setErr('');
-    const body = { name: form.name.trim(), instructions: form.instructions, model: form.model || null, permissionMode: form.permissionMode, projectId: form.projectId || null };
+    const temperature = num(form.temperature), topP = num(form.topP), maxTokens = num(form.maxTokens);
+    if (temperature !== null && !(temperature >= 0 && temperature <= 2)) return setErr('Temperature must be between 0 and 2.');
+    if (topP !== null && !(topP > 0 && topP <= 1)) return setErr('Top P must be above 0 and at most 1.');
+    if (maxTokens !== null && !(Number.isInteger(maxTokens) && maxTokens >= 1)) return setErr('Max output tokens must be a whole number.');
+    const body = { name: form.name.trim(), instructions: form.instructions, model: form.model || null, permissionMode: form.permissionMode, projectId: form.projectId || null, temperature, topP, maxTokens };
     try {
       if (editing === 'new') await api('/agents', { method: 'POST', body: JSON.stringify(body) });
       else await api(`/agents/${editing}`, { method: 'PATCH', body: JSON.stringify(body) });
@@ -63,6 +72,23 @@ export default function AgentsPage() {
             </Select>
           </label>
         </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+          <label style={lbl}>
+            Temperature <span style={{ color: '#6b7280' }}>0–2 · empty = model default</span>
+            <Input inputMode="decimal" placeholder="e.g. 0.2 code, 0.9 writing" value={form.temperature} onChange={(e) => setForm({ ...form, temperature: e.target.value })} />
+          </label>
+          <label style={lbl}>
+            Top P <span style={{ color: '#6b7280' }}>0–1 · optional</span>
+            <Input inputMode="decimal" placeholder="model default" value={form.topP} onChange={(e) => setForm({ ...form, topP: e.target.value })} />
+          </label>
+          <label style={lbl}>
+            Max output tokens
+            <Input inputMode="numeric" placeholder="model default" value={form.maxTokens} onChange={(e) => setForm({ ...form, maxTokens: e.target.value.replace(/\D/g, '') })} />
+          </label>
+        </div>
+        <div style={{ fontSize: 12, color: '#6b7280', marginTop: -4 }}>
+          Lower temperature = precise and repeatable (code, data, translation); higher = more varied wording (creative writing). Sent with every request this agent makes. OpenAI's own reasoning models (o-series, GPT-5) ignore sampling settings; on the Messages API temperature is capped at 1 and Top P is only used when temperature is empty.
+        </div>
         <label style={lbl}>
           Permissions
           <Select value={form.permissionMode} onChange={(e) => setForm({ ...form, permissionMode: e.target.value })}>
@@ -80,15 +106,26 @@ export default function AgentsPage() {
 
   return (
     <div>
-      <PageHeader title="Agents" actions={!editing && <Button onClick={() => startEdit()}>New agent</Button>}>
+      <PageHeader
+        title="Agents"
+        actions={
+          !editing && (
+            <>
+              <Button variant="ghost" onClick={async () => { const r = await api<{ added: number }>('/agents/restore-builtins', { method: 'POST', body: '{}' }); setErr(r.added ? '' : 'All built-in agents are already here.'); load(); }}>Restore built-ins</Button>
+              <Button onClick={() => startEdit()}>New agent</Button>
+            </>
+          )
+        }
+      >
         An agent is a reusable assistant with its own instructions, model and permissions. Pick one in Chat, give it background tasks, put several in a group chat, or run it on a schedule.
       </PageHeader>
       {editing && formCard}
+      {err && !editing && <div style={{ color: '#9ca3af', fontSize: 13, marginBottom: 8 }}>{err}</div>}
       {!list.length && !editing && <Empty>No agents yet. Without one, chats use the default assistant. Create an agent for a role you use often.</Empty>}
       {list.map((a) => (
         <Card
           key={a.id}
-          title={a.name}
+          title={a.preset ? `${a.name} · built-in` : a.name}
           actions={
             <>
               <Button variant="ghost" onClick={() => nav(`/chat?agent=${a.id}`)} disabled={!a.enabled}>Chat</Button>
@@ -101,7 +138,9 @@ export default function AgentsPage() {
           <div style={{ fontSize: 13, color: '#9ca3af', whiteSpace: 'pre-wrap', maxHeight: 80, overflow: 'hidden' }}>{a.instructions || 'No instructions.'}</div>
           <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>
             {a.enabled ? '' : 'disabled · '}
-            {MODES[a.permissionMode]?.split(' —')[0] ?? a.permissionMode} · {a.model || 'default model'}
+            {MODES[a.permissionMode]?.split(' —')[0] ?? a.permissionMode} · {a.model || 'default model'} · temperature {a.temperature ?? 'default'}
+            {a.topP != null ? ` · top P ${a.topP}` : ''}
+            {a.maxTokens != null ? ` · max ${a.maxTokens} tokens` : ''}
             {a.projectId ? ` · ${projects.find((p) => p.id === a.projectId)?.name ?? 'project'}` : ''}
           </div>
         </Card>

@@ -418,6 +418,10 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
         system,
         tools,
         toolChoice: tools.length ? 'auto' : undefined,
+        // The agent's own sampling settings go on every request it makes.
+        temperature: agent?.temperature ?? undefined,
+        topP: agent?.topP ?? undefined,
+        maxTokens: agent?.maxTokens ?? undefined,
         signal: input.signal,
       })) {
         if (ev.type === 'delta') {

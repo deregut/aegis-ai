@@ -2,6 +2,9 @@
 
 ## 1.2.0 — usability pass
 
+- Built-in agents (Writer, Coder, Researcher, Translator, Data Analyst, Proofreader) created on first use, restorable; every agent has temperature / top P / max output tokens that are sent on each request (verified per API format).
+- Migrations: the idempotent schema file is re-applied when it changes (checksum), so upgrades reach existing databases.
+
 - Settings: chat providers have no built-in vendors (API format + your Base URL + key), several models per provider, Fetch models with real errors, Test, per-provider save/delete; one embedding and one rerank service with Test; keys typed directly and stored encrypted.
 - Agents page (create/edit, model, project, permissions); chat agent picker only when agents exist; deep links from Projects/Agents into Chat.
 - Projects show their chats/files/knowledge bases and open a new chat or their files.

@@ -79,6 +79,7 @@ export const geminiAdapter: LlmAdapter = {
     const systemText = [opts.system, ...conv.system].filter(Boolean).join('\n\n');
     const generationConfig: Record<string, unknown> = {};
     if (opts.temperature !== undefined) generationConfig.temperature = opts.temperature;
+    if (opts.topP !== undefined) generationConfig.topP = opts.topP;
     if (opts.maxTokens) generationConfig.maxOutputTokens = opts.maxTokens;
     const body: Record<string, unknown> = { contents: conv.contents, generationConfig };
     if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };

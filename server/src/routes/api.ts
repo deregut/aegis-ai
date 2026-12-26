@@ -713,8 +713,17 @@ const agentFields = z.object({
   model: z.string().max(200).nullable().optional(),
   permissionMode: zMode.default('smart'),
   enabled: z.boolean().optional(),
+  temperature: z.number().min(0).max(2).nullable().optional(),
+  topP: z.number().gt(0).max(1).nullable().optional(),
+  maxTokens: z.number().int().min(1).max(1_000_000).nullable().optional(),
+});
+apiRoutes.post('/agents/restore-builtins', async (c) => {
+  const { restoreBuiltinAgents } = await import('../console/presets.js');
+  return c.json({ added: await restoreBuiltinAgents() });
 });
 apiRoutes.get('/agents', async (c) => {
+  const { ensureBuiltinAgents } = await import('../console/presets.js');
+  await ensureBuiltinAgents();
   const rows = await listAgents();
   return c.json({ items: rows, total: rows.length });
 });

@@ -30,6 +30,7 @@ export interface LlmOptions {
   apiKey?: string;
   baseUrl?: string;
   temperature?: number;
+  topP?: number;
   maxTokens?: number;
   system?: string;
   tools?: LlmToolDef[];

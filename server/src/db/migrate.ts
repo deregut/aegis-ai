@@ -1,4 +1,5 @@
 import { readdir, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sql, runInTransaction } from './client.js';
@@ -87,16 +88,28 @@ export async function runMigrations(dir = MIGRATIONS_DIR): Promise<string[]> {
     return [];
   }
 
+  await sql`ALTER TABLE __drizzle_migrations ADD COLUMN IF NOT EXISTS checksum text`;
+
   const applied: string[] = [];
   for (const file of files) {
-    const done = await sql`SELECT 1 FROM __drizzle_migrations WHERE name = ${file}`;
-    if (done.length > 0) continue;
-    logger.info({ file }, 'applying migration');
     const source = await readFile(join(dir, file), 'utf8');
+    const checksum = createHash('sha256').update(source).digest('hex');
+    const done = (await sql`SELECT checksum FROM __drizzle_migrations WHERE name = ${file}`) as { checksum: string | null }[];
+    // The schema file is idempotent (IF NOT EXISTS everywhere), so an updated
+    // file is simply applied again; an unchanged one is skipped.
+    if (done.length > 0 && done[0].checksum === checksum) continue;
+    if (done.length > 0 && done[0].checksum === null) {
+      // Recorded before checksums existed: apply once more to pick up upgrades.
+      logger.info({ file }, 're-applying migration (no checksum recorded)');
+    } else if (done.length > 0) logger.info({ file }, 're-applying changed migration');
+    else logger.info({ file }, 'applying migration');
     // Each file is applied atomically together with its bookkeeping row.
     await runInTransaction([
       ...splitStatements(source).map((text) => ({ text })),
-      { text: 'INSERT INTO __drizzle_migrations (name) VALUES ($1)', params: [file] },
+      {
+        text: 'INSERT INTO __drizzle_migrations (name, checksum) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET checksum = EXCLUDED.checksum, applied_at = now()',
+        params: [file, checksum],
+      },
     ]);
     applied.push(file);
     logger.info({ file }, 'migration applied');

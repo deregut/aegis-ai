@@ -78,7 +78,9 @@ export const anthropicAdapter: LlmAdapter = {
       if (opts.toolChoice === 'required') body.tool_choice = { type: 'any' };
       else if (opts.toolChoice === 'none') body.tool_choice = { type: 'none' };
     }
-    if (opts.temperature !== undefined) body.temperature = opts.temperature;
+    // Messages API: temperature is 0–1, and newer models refuse temperature and top_p together.
+    if (opts.temperature !== undefined) body.temperature = Math.min(Math.max(opts.temperature, 0), 1);
+    else if (opts.topP !== undefined) body.top_p = opts.topP;
 
     let res: Response;
     try {

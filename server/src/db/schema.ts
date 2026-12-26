@@ -13,6 +13,7 @@ import {
   index,
   primaryKey,
   customType,
+  real,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
@@ -245,6 +246,12 @@ export const agents = pgTable('agents', {
   model: text('model'),
   permissionMode: text('permission_mode').notNull().default('smart'), // readonly | smart | root
   enabled: boolean('enabled').notNull().default(true),
+  /** sampling settings sent with every request this agent makes; null = model default */
+  temperature: real('temperature'),
+  topP: real('top_p'),
+  maxTokens: integer('max_tokens'),
+  /** id of the built-in preset this agent was created from, if any */
+  preset: text('preset'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

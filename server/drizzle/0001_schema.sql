@@ -180,6 +180,10 @@ CREATE TABLE IF NOT EXISTS agents (
   model text,
   permission_mode text NOT NULL DEFAULT 'smart',
   enabled boolean NOT NULL DEFAULT true,
+  temperature real,
+  top_p real,
+  max_tokens integer,
+  preset text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -336,6 +340,10 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS compressed_before integer NOT NULL DEFAULT 0;
 ALTER TABLE owners ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_name text;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS temperature real;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS top_p real;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS max_tokens integer;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS preset text;
 ALTER TABLE skills ADD COLUMN IF NOT EXISTS agent_ids text[] NOT NULL DEFAULT '{}';
 ALTER TABLE skills ADD COLUMN IF NOT EXISTS models text[] NOT NULL DEFAULT '{}';
 ALTER TABLE approvals ADD COLUMN IF NOT EXISTS project_id uuid;

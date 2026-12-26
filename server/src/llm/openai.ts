@@ -53,7 +53,12 @@ export const openaiAdapter: LlmAdapter = {
       body.tools = opts.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
       if (opts.toolChoice) body.tool_choice = opts.toolChoice;
     }
-    if (opts.temperature !== undefined) body.temperature = opts.temperature;
+    // OpenAI's own reasoning models (o-series, gpt-5) reject sampling parameters; everything else gets them.
+    const fixedSampling = official && /^(o\d|gpt-5)/i.test(opts.model);
+    if (!fixedSampling) {
+      if (opts.temperature !== undefined) body.temperature = opts.temperature;
+      if (opts.topP !== undefined) body.top_p = opts.topP;
+    }
     if (opts.maxTokens) {
       // Official API: max_tokens is rejected by reasoning models; compatible servers mostly only know max_tokens.
       if (compatible) body.max_tokens = opts.maxTokens;
