@@ -984,14 +984,21 @@ const providerItem = z
     dim: z.number().int().positive().max(16000).optional(),
     vaultSecret: z.string().max(200).optional(),
     enabled: z.boolean().default(true),
+    /** A key typed in Settings: stored encrypted in the vault, never saved in settings. */
+    apiKey: z.string().max(10_000).optional(),
   })
   .passthrough();
+
+/** Vault secret name holding a provider's typed key. */
+const providerSecretName = (kind: string, id: string) => `provider-${kind}-${id}`;
 
 apiRoutes.get('/providers/:kind', async (c) => {
   const kind = c.req.param('kind');
   if (!['chat', 'embedding', 'rerank'].includes(kind)) throw new HttpError(400, 'invalid kind');
   const { getProviders } = await import('../settings/providers.js');
-  return c.json(await getProviders(kind as 'chat'));
+  const list = (await getProviders(kind as 'chat')) as any[];
+  // Never return key material; just whether one is set.
+  return c.json(list.map(({ apiKey: _drop, ...p }) => ({ ...p, hasKey: Boolean(p.vaultSecret) })));
 });
 apiRoutes.put('/providers/:kind', async (c) => {
   const kind = c.req.param('kind');
@@ -1002,8 +1009,30 @@ apiRoutes.put('/providers/:kind', async (c) => {
     if (ids.has(p.id)) throw new HttpError(400, `duplicate provider id ${p.id}`);
     ids.add(p.id);
   }
-  const { setProviders } = await import('../settings/providers.js');
-  await setProviders(kind as 'chat', b.list.map((p) => ({ ...p, kind, baseUrl: p.baseUrl || undefined, modelsUrl: p.modelsUrl || undefined })) as any);
+  const { setProviders, providerKeyHost } = await import('../settings/providers.js');
+  const { listSecrets, createSecret, updateSecret } = await import('../vault/vault.js');
+  const existing = await listSecrets();
+  const saved = [];
+  for (const { apiKey, hasKey: _h, ...p } of b.list as any[]) {
+    const item = { ...p, kind, baseUrl: p.baseUrl || undefined, modelsUrl: p.modelsUrl || undefined };
+    const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (key) {
+      const host = providerKeyHost(kind as 'chat', item);
+      if (!host) throw new HttpError(400, `provider "${p.name || p.id}": set a Base URL so the key can be bound to its host`);
+      const name = providerSecretName(kind, p.id);
+      const found = existing.find((s) => s.name === name);
+      if (found) await updateSecret(found.id, { value: key, allowedDomains: [host], kind: p.provider });
+      else await createSecret({ name, value: key, kind: p.provider, allowedDomains: [host] });
+      item.vaultSecret = name;
+    } else if (item.vaultSecret === providerSecretName(kind, p.id)) {
+      // Base URL may have changed: keep the stored key bound to the current host.
+      const host = providerKeyHost(kind as 'chat', item);
+      const found = existing.find((s) => s.name === item.vaultSecret);
+      if (host && found && !(found.allowedDomains ?? []).includes(host)) await updateSecret(found.id, { allowedDomains: [host] });
+    }
+    saved.push(item);
+  }
+  await setProviders(kind as 'chat', saved as any);
   return c.json({ ok: true });
 });
 apiRoutes.post('/providers/:kind/models', async (c) => {
@@ -1011,7 +1040,8 @@ apiRoutes.post('/providers/:kind/models', async (c) => {
   if (!['chat', 'embedding', 'rerank'].includes(kind)) throw new HttpError(400, 'invalid kind');
   const b = await body(c, z.object({ provider: providerItem }));
   const { listModels } = await import('../settings/providers.js');
-  return c.json({ models: await listModels(kind as 'chat', b.provider as any) });
+  const { apiKey, ...cfg } = b.provider as any;
+  return c.json({ models: await listModels(kind as 'chat', cfg, typeof apiKey === 'string' ? apiKey.trim() || undefined : undefined) });
 });
 
 // ── MCP server endpoint (Aegis as an MCP server, Streamable HTTP) ────────────

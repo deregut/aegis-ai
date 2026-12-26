@@ -66,6 +66,7 @@ export default function ChatPage() {
   const [convos, setConvos] = useState<Conv[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [all, setAll] = useState<Msg[]>([]);
   const [leaf, setLeaf] = useState<string | null>(null);
   const [input, setInput] = useState('');
@@ -99,6 +100,9 @@ export default function ChatPage() {
     refreshConvos();
     api<Project[]>('/projects').then(setProjects).catch(() => {});
     api<{ items: Agent[] }>('/agents').then((r) => setAgents(r.items)).catch(() => {});
+    api<{ model: string; enabled: boolean }[]>('/providers/chat')
+      .then((list) => setModelOptions([...new Set(list.filter((p) => p.enabled && p.model).map((p) => p.model))]))
+      .catch(() => {});
   }, [refreshConvos]);
 
   useEffect(() => {
@@ -287,7 +291,7 @@ export default function ChatPage() {
           )}
           <input list="models" placeholder="model (default)" value={model} onChange={(e) => setModel(e.target.value)} style={{ background: '#111827', border: '1px solid #1f2937', borderRadius: 8, padding: '6px 10px', color: '#e5e7eb', width: 180 }} />
           <datalist id="models">
-            {['gpt-5.1', 'gpt-5-mini', 'claude-sonnet-4-5', 'claude-opus-4-5', 'gemini-3-pro-preview', 'gemini-2.5-flash'].map((m) => <option key={m} value={m} />)}
+            {modelOptions.map((m) => <option key={m} value={m} />)}
           </datalist>
           <Select value={mode} onChange={(e) => setMode(e.target.value)} style={{ width: 170 }}>
             <option value="">mode: project default</option>

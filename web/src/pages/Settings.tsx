@@ -4,65 +4,183 @@ import { t } from '../i18n';
 import { Button, Card, Input, Select } from '../components/ui';
 
 type Kind = 'chat' | 'embedding' | 'rerank';
-interface Provider { id: string; provider: string; name: string; model: string; baseUrl?: string; vaultSecret?: string; dim?: number; enabled: boolean }
+interface Provider {
+  id: string;
+  provider: string;
+  name: string;
+  model: string;
+  baseUrl?: string;
+  vaultSecret?: string;
+  dim?: number;
+  enabled: boolean;
+  hasKey?: boolean;
+  /** typed in this form, sent once on save, never read back */
+  apiKey?: string;
+}
 interface Secret { id: string; name: string; allowedDomains: string[] }
 
-const PROVIDERS: Record<Kind, string[]> = {
-  chat: ['openai', 'anthropic', 'gemini', 'custom'],
-  embedding: ['openai', 'cohere', 'voyage', 'jina', 'custom'],
-  rerank: ['cohere', 'jina', 'custom'],
+const PROVIDERS: Record<Kind, { value: string; label: string; baseUrl?: string }[]> = {
+  chat: [
+    { value: 'openai', label: 'OpenAI' },
+    { value: 'anthropic', label: 'Anthropic (Claude)' },
+    { value: 'gemini', label: 'Google Gemini' },
+    { value: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
+    { value: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1' },
+    { value: 'xai', label: 'xAI (Grok)', baseUrl: 'https://api.x.ai/v1' },
+    { value: 'mistral', label: 'Mistral', baseUrl: 'https://api.mistral.ai/v1' },
+    { value: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' },
+    { value: 'together', label: 'Together AI', baseUrl: 'https://api.together.xyz/v1' },
+    { value: 'fireworks', label: 'Fireworks AI', baseUrl: 'https://api.fireworks.ai/inference/v1' },
+    { value: 'perplexity', label: 'Perplexity', baseUrl: 'https://api.perplexity.ai' },
+    { value: 'moonshot', label: 'Moonshot (Kimi)', baseUrl: 'https://api.moonshot.ai/v1' },
+    { value: 'qwen', label: 'Alibaba Qwen (DashScope)', baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1' },
+    { value: 'zhipu', label: 'Zhipu GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
+    { value: 'siliconflow', label: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1' },
+    { value: 'ollama', label: 'Ollama (self-hosted)', baseUrl: 'http://localhost:11434/v1' },
+    { value: 'custom', label: 'Other OpenAI-compatible (relay / proxy)' },
+  ],
+  embedding: [
+    { value: 'openai', label: 'OpenAI' },
+    { value: 'cohere', label: 'Cohere' },
+    { value: 'voyage', label: 'Voyage' },
+    { value: 'jina', label: 'Jina' },
+    { value: 'custom', label: 'OpenAI-compatible' },
+  ],
+  rerank: [
+    { value: 'cohere', label: 'Cohere' },
+    { value: 'jina', label: 'Jina' },
+    { value: 'custom', label: 'Custom' },
+  ],
 };
-const HINT: Record<Kind, string> = {
-  chat: 'Base URL is optional for OpenAI/Anthropic/Gemini. "custom" = any OpenAI-compatible endpoint (e.g. https://relay.example.com/v1).',
-  embedding: 'The first enabled provider is used for memories and knowledge bases.',
-  rerank: 'Optional: re-orders knowledge-base search results.',
+const TITLE: Record<Kind, string> = { chat: 'Chat models', embedding: 'Embeddings (memory & knowledge base)', rerank: 'Rerank (optional)' };
+const presetBase = (kind: Kind, provider: string) => PROVIDERS[kind].find((x) => x.value === provider)?.baseUrl;
+const BASE_HINT: Record<string, string> = {
+  openai: 'https://api.openai.com/v1 (leave empty for default)',
+  anthropic: 'https://api.anthropic.com/v1 (leave empty for default)',
+  gemini: 'leave empty for default',
+  custom: 'https://your-relay.example.com/v1 (required)',
+  cohere: 'leave empty for default',
+  voyage: 'leave empty for default',
+  jina: 'leave empty for default',
 };
 
-function ProviderEditor({ kind, secrets }: { kind: Kind; secrets: Secret[] }) {
-  const [list, setList] = useState<Provider[]>([]);
-  const [msg, setMsg] = useState('');
-  const [models, setModels] = useState<Record<string, string[]>>({});
-  useEffect(() => { api<Provider[]>(`/providers/${kind}`).then(setList).catch(() => {}); }, [kind]);
+function ProviderCard(props: { kind: Kind; p: Provider; onChange: (patch: Partial<Provider>) => void; onRemove: () => void }) {
+  const { kind, p, onChange } = props;
+  const [models, setModels] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [modelMsg, setModelMsg] = useState('');
 
-  const update = (i: number, patch: Partial<Provider>) => setList((l) => l.map((p, j) => (j === i ? { ...p, ...patch } : p)));
-  const add = () => setList((l) => [...l, { id: `${kind}-${Date.now().toString(36)}`, provider: PROVIDERS[kind][0], name: '', model: '', enabled: true }]);
-  const save = async () => {
-    setMsg('');
+  const fetchModels = async () => {
+    setLoading(true);
+    setModelMsg('');
     try {
-      await api(`/providers/${kind}`, { method: 'PUT', body: JSON.stringify({ list: list.map((p) => ({ ...p, baseUrl: p.baseUrl || undefined, vaultSecret: p.vaultSecret || undefined, dim: p.dim ? Number(p.dim) : undefined })) }) });
-      setMsg('Saved.');
+      const r = await api<{ models: { id: string }[] }>(`/providers/${kind}/models`, { method: 'POST', body: JSON.stringify({ provider: { ...p, baseUrl: p.baseUrl || undefined } }) });
+      const ids = r.models.map((m) => m.id).sort();
+      setModels(ids);
+      setModelMsg(ids.length ? `${ids.length} models found` : 'No models returned — check the API key and Base URL.');
+      if (ids.length && !p.model) onChange({ model: ids[0] });
     } catch (e: any) {
-      setMsg(e.message);
+      setModelMsg(e.message);
+    } finally {
+      setLoading(false);
     }
-  };
-  const fetchModels = async (p: Provider) => {
-    const r = await api<{ models: { id: string }[] }>(`/providers/${kind}/models`, { method: 'POST', body: JSON.stringify({ provider: p }) }).catch(() => ({ models: [] }));
-    setModels((m) => ({ ...m, [p.id]: r.models.map((x) => x.id) }));
   };
 
   return (
-    <Card title={`${kind} providers`} actions={<><Button variant="ghost" onClick={add}>{t('common.add')}</Button><Button onClick={save}>{t('common.save')}</Button></>}>
-      <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 8 }}>{HINT[kind]}</div>
-      {list.map((p, i) => (
-        <div key={p.id} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', borderTop: '1px solid #1f2937', padding: '8px 0' }}>
-          <Select value={p.provider} onChange={(e) => update(i, { provider: e.target.value })} style={{ width: 120 }}>
-            {PROVIDERS[kind].map((x) => <option key={x} value={x}>{x}</option>)}
+    <div style={{ border: '1px solid #1f2937', borderRadius: 10, padding: 14, marginBottom: 12, display: 'grid', gap: 10 }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <label style={{ ...lbl, flex: 1 }}>
+          Provider
+          <Select
+            value={p.provider}
+            onChange={(e) => {
+              const next = e.target.value;
+              // Fill the preset's Base URL unless the user typed their own.
+              const typedOwn = p.baseUrl && p.baseUrl !== presetBase(kind, p.provider);
+              onChange({ provider: next, ...(typedOwn ? {} : { baseUrl: presetBase(kind, next) ?? '' }) });
+            }}
+          >
+            {PROVIDERS[kind].map((x) => <option key={x.value} value={x.value}>{x.label}</option>)}
           </Select>
-          <Input placeholder="display name" value={p.name} onChange={(e) => update(i, { name: e.target.value })} style={{ width: 140 }} />
-          <Input list={`models-${p.id}`} placeholder="model" value={p.model} onChange={(e) => update(i, { model: e.target.value })} style={{ width: 180 }} />
-          <datalist id={`models-${p.id}`}>{(models[p.id] ?? []).map((m) => <option key={m} value={m} />)}</datalist>
-          {kind === 'chat' && <Button variant="ghost" onClick={() => fetchModels(p)}>models</Button>}
-          <Input placeholder="base URL (optional)" value={p.baseUrl ?? ''} onChange={(e) => update(i, { baseUrl: e.target.value })} style={{ width: 240 }} />
-          {kind === 'embedding' && <Input placeholder="dim" value={p.dim ?? ''} onChange={(e) => update(i, { dim: Number(e.target.value) || undefined })} style={{ width: 70 }} />}
-          <Select value={p.vaultSecret ?? ''} onChange={(e) => update(i, { vaultSecret: e.target.value })} style={{ width: 180 }}>
-            <option value="">API key: none / auto</option>
-            {secrets.map((s) => <option key={s.id} value={s.name}>key: {s.name}</option>)}
-          </Select>
-          <label style={{ fontSize: 13, color: '#cbd5e1' }}>
-            <input type="checkbox" checked={p.enabled} onChange={(e) => update(i, { enabled: e.target.checked })} /> enabled
-          </label>
-          <Button variant="danger" onClick={() => setList((l) => l.filter((_, j) => j !== i))}>×</Button>
+        </label>
+        <label style={{ fontSize: 13, color: '#cbd5e1', alignSelf: 'flex-end', paddingBottom: 8 }}>
+          <input type="checkbox" checked={p.enabled} onChange={(e) => onChange({ enabled: e.target.checked })} /> Enabled
+        </label>
+        <Button variant="danger" onClick={props.onRemove} style={{ alignSelf: 'flex-end' }}>Remove</Button>
+      </div>
+      <label style={lbl}>
+        Base URL
+        <Input placeholder={BASE_HINT[p.provider] ?? presetBase(kind, p.provider) ?? ''} value={p.baseUrl ?? ''} onChange={(e) => onChange({ baseUrl: e.target.value })} />
+      </label>
+      <label style={lbl}>
+        API key {p.hasKey && !p.apiKey ? <span style={{ color: '#4ade80' }}>· saved (leave empty to keep)</span> : null}
+        <Input type="password" autoComplete="off" placeholder={p.hasKey ? '••••••••  (saved)' : 'sk-…'} value={p.apiKey ?? ''} onChange={(e) => onChange({ apiKey: e.target.value })} />
+      </label>
+      <label style={lbl}>
+        Model
+        <div style={{ display: 'flex', gap: 8 }}>
+          <Input list={`models-${p.id}`} placeholder={kind === 'chat' ? 'e.g. gpt-5.1 — or fetch the list' : 'model id'} value={p.model} onChange={(e) => onChange({ model: e.target.value })} style={{ flex: 1 }} />
+          <datalist id={`models-${p.id}`}>{models.map((m) => <option key={m} value={m} />)}</datalist>
+          {kind === 'chat' && <Button variant="ghost" onClick={fetchModels} disabled={loading}>{loading ? 'Loading…' : 'Fetch models'}</Button>}
         </div>
+        {modelMsg && <span style={{ color: '#9ca3af' }}>{modelMsg}</span>}
+      </label>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <label style={{ ...lbl, flex: 1 }}>
+          Display name (optional)
+          <Input value={p.name} onChange={(e) => onChange({ name: e.target.value })} />
+        </label>
+        {kind === 'embedding' && (
+          <label style={{ ...lbl, width: 140 }}>
+            Dimensions
+            <Input placeholder="e.g. 1536" value={p.dim ?? ''} onChange={(e) => onChange({ dim: Number(e.target.value) || undefined })} />
+          </label>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ProviderEditor({ kind }: { kind: Kind }) {
+  const [list, setList] = useState<Provider[]>([]);
+  const [msg, setMsg] = useState('');
+  const [saving, setSaving] = useState(false);
+  const load = () => api<Provider[]>(`/providers/${kind}`).then(setList).catch(() => {});
+  useEffect(() => { load(); }, [kind]);
+
+  const update = (i: number, patch: Partial<Provider>) => setList((l) => l.map((p, j) => (j === i ? { ...p, ...patch } : p)));
+  const add = () => setList((l) => [...l, { id: `${kind}-${Date.now().toString(36)}`, provider: PROVIDERS[kind][0].value, name: '', model: '', enabled: true, baseUrl: PROVIDERS[kind][0].baseUrl }]);
+  const save = async () => {
+    setMsg('');
+    setSaving(true);
+    try {
+      await api(`/providers/${kind}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          list: list.map(({ hasKey: _h, ...p }) => ({
+            ...p,
+            name: p.name || PROVIDERS[kind].find((x) => x.value === p.provider)?.label || p.provider,
+            baseUrl: p.baseUrl?.trim() || undefined,
+            apiKey: p.apiKey?.trim() || undefined,
+            vaultSecret: p.vaultSecret || undefined,
+            dim: p.dim ? Number(p.dim) : undefined,
+          })),
+        }),
+      });
+      setMsg('Saved.');
+      await load();
+    } catch (e: any) {
+      setMsg(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card title={TITLE[kind]} actions={<><Button variant="ghost" onClick={add}>Add provider</Button><Button onClick={save} disabled={saving}>{saving ? 'Saving…' : t('common.save')}</Button></>}>
+      {!list.length && <div style={{ fontSize: 13, color: '#6b7280' }}>No provider yet. Click “Add provider”.</div>}
+      {list.map((p, i) => (
+        <ProviderCard key={p.id} kind={kind} p={p} onChange={(patch) => update(i, patch)} onRemove={() => setList((l) => l.filter((_, j) => j !== i))} />
       ))}
       {msg && <div style={{ fontSize: 13, color: msg === 'Saved.' ? '#4ade80' : '#f87171' }}>{msg}</div>}
     </Card>
@@ -75,15 +193,34 @@ export default function SettingsPage() {
   const [msg, setMsg] = useState('');
   const [pw, setPw] = useState({ current: '', next: '' });
   const [pwMsg, setPwMsg] = useState('');
+  const [searchKey, setSearchKey] = useState('');
+  const [imageKey, setImageKey] = useState('');
 
   useEffect(() => {
     api<Secret[]>('/secrets').then(setSecrets).catch(() => {});
     api<Record<string, any>>('/settings').then(setS).catch(() => {});
   }, []);
 
+  /** Store a typed key in the vault (bound to `host`) and return the secret name to reference. */
+  const storeKey = async (name: string, value: string, host: string) => {
+    const found = secrets.find((x) => x.name === name);
+    if (found) await api(`/secrets/${found.id}`, { method: 'PATCH', body: JSON.stringify({ value, allowedDomains: [host] }) });
+    else await api('/secrets', { method: 'POST', body: JSON.stringify({ name, value, kind: 'api_key', allowedDomains: [host] }) });
+    return name;
+  };
+  const SEARCH_HOSTS: Record<string, string> = { tavily: 'api.tavily.com', brave: 'api.search.brave.com', serper: 'google.serper.dev' };
+
   const saveGeneral = async () => {
     setMsg('');
     try {
+      if (searchKey.trim() && s.search_provider?.provider) {
+        s.search_provider.vaultSecret = await storeKey('search-provider-key', searchKey.trim(), SEARCH_HOSTS[s.search_provider.provider]);
+      }
+      if (imageKey.trim()) {
+        let host = 'api.openai.com';
+        try { if (s.image_provider?.baseUrl) host = new URL(s.image_provider.baseUrl).hostname; } catch { throw new Error('Image base URL is not a valid URL'); }
+        s.image_provider = { ...(s.image_provider ?? {}), vaultSecret: await storeKey('image-provider-key', imageKey.trim(), host) };
+      }
       await api('/settings', {
         method: 'PUT',
         body: JSON.stringify({
@@ -96,6 +233,9 @@ export default function SettingsPage() {
         }),
       });
       setMsg('Saved.');
+      setSearchKey('');
+      setImageKey('');
+      api<Secret[]>('/secrets').then(setSecrets).catch(() => {});
     } catch (e: any) {
       setMsg(e.message);
     }
@@ -114,9 +254,9 @@ export default function SettingsPage() {
   return (
     <div>
       <h2 style={{ marginTop: 0 }}>{t('nav.settings')}</h2>
-      <ProviderEditor kind="chat" secrets={secrets} />
-      <ProviderEditor kind="embedding" secrets={secrets} />
-      <ProviderEditor kind="rerank" secrets={secrets} />
+      <ProviderEditor kind="chat" />
+      <ProviderEditor kind="embedding" />
+      <ProviderEditor kind="rerank" />
 
       <Card title="General" actions={<Button onClick={saveGeneral}>{t('common.save')}</Button>}>
         <div style={{ display: 'grid', gap: 10, maxWidth: 720 }}>
@@ -130,10 +270,7 @@ export default function SettingsPage() {
                 <option value="brave">Brave Search</option>
                 <option value="serper">Serper (Google)</option>
               </Select>
-              <Select value={s.search_provider?.vaultSecret ?? ''} onChange={(e) => setS({ ...s, search_provider: { ...(s.search_provider ?? {}), vaultSecret: e.target.value } })}>
-                <option value="">— API key secret —</option>
-                {secrets.map((x) => <option key={x.id} value={x.name}>{x.name}</option>)}
-              </Select>
+              <Input type="password" autoComplete="off" placeholder={s.search_provider?.vaultSecret ? '••••••••  (saved, leave empty to keep)' : 'API key'} value={searchKey} onChange={(e) => setSearchKey(e.target.value)} />
             </div>
           </label>
           <label style={lbl}>
@@ -141,10 +278,7 @@ export default function SettingsPage() {
             <div style={{ display: 'flex', gap: 8 }}>
               <Input placeholder="base URL (default OpenAI)" value={s.image_provider?.baseUrl ?? ''} onChange={(e) => setS({ ...s, image_provider: { ...(s.image_provider ?? {}), baseUrl: e.target.value } })} />
               <Input placeholder="model (gpt-image-1)" value={s.image_provider?.model ?? ''} onChange={(e) => setS({ ...s, image_provider: { ...(s.image_provider ?? {}), model: e.target.value } })} />
-              <Select value={s.image_provider?.vaultSecret ?? ''} onChange={(e) => setS({ ...s, image_provider: { ...(s.image_provider ?? {}), vaultSecret: e.target.value } })}>
-                <option value="">— API key secret —</option>
-                {secrets.map((x) => <option key={x.id} value={x.name}>{x.name}</option>)}
-              </Select>
+              <Input type="password" autoComplete="off" placeholder={s.image_provider?.vaultSecret ? '••••••••  (saved)' : 'API key'} value={imageKey} onChange={(e) => setImageKey(e.target.value)} />
             </div>
           </label>
           <label style={lbl}>

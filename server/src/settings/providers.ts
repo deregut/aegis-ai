@@ -8,7 +8,8 @@ export type ProviderKind = 'chat' | 'embedding' | 'rerank';
 export interface ChatProvider {
   id: string;
   kind: 'chat';
-  provider: 'openai' | 'anthropic' | 'gemini' | 'custom';
+  /** openai | anthropic | gemini, or any OpenAI-compatible preset id (custom, deepseek, openrouter…) */
+  provider: string;
   name: string;
   model: string;
   baseUrl?: string;
@@ -76,6 +77,11 @@ const DEFAULT_ENDPOINTS: Record<string, string> = {
   gemini: 'https://generativelanguage.googleapis.com/v1beta',
 };
 
+/** Any provider other than the three native APIs speaks the OpenAI Chat Completions protocol. */
+export function isCompatibleProvider(provider: string): boolean {
+  return provider !== 'openai' && provider !== 'anthropic' && provider !== 'gemini';
+}
+
 function adapterIdFor(cfg: ChatProvider): 'openai' | 'anthropic' | 'gemini' {
   if (cfg.provider === 'anthropic') return 'anthropic';
   if (cfg.provider === 'gemini') return 'gemini';
@@ -114,15 +120,35 @@ export async function getChatProvider(model?: string, hintProvider?: string): Pr
       const hit = list.find((p) => p.provider === fam);
       if (hit) return { cfg: hit, adapterId: adapterIdFor(hit) };
       // No provider of that family: an OpenAI-compatible relay can usually serve it.
-      const relay = list.find((p) => p.provider === 'custom');
+      const relay = list.find((p) => isCompatibleProvider(p.provider));
       if (relay) return { cfg: relay, adapterId: 'openai' };
       // Otherwise the family's native adapter with a domain-bound vault key.
       return { adapterId: fam as 'openai' | 'anthropic' | 'gemini' };
     }
   }
-  const fallback = (model ? list.find((p) => p.provider === 'custom') : undefined) ?? list[0];
+  const fallback = (model ? list.find((p) => isCompatibleProvider(p.provider)) : undefined) ?? list[0];
   if (fallback) return { cfg: fallback, adapterId: adapterIdFor(fallback) };
   return { adapterId: 'openai' };
+}
+
+/** Default endpoints of embedding / rerank providers (for binding a typed key to its host). */
+const DEFAULT_AUX_ENDPOINTS: Record<string, string> = {
+  cohere: 'https://api.cohere.com/v2/embed',
+  voyage: 'https://api.voyageai.com/v1/embeddings',
+  jina: 'https://api.jina.ai/v1/embeddings',
+};
+
+/** Hostname a provider's key may be sent to, or null when it can't be determined (custom without base URL). */
+export function providerKeyHost(kind: ProviderKind, cfg: { provider: string; baseUrl?: string }): string | null {
+  const url =
+    cfg.baseUrl ||
+    (kind === 'chat' ? DEFAULT_ENDPOINTS[cfg.provider] : DEFAULT_AUX_ENDPOINTS[cfg.provider] ?? (cfg.provider === 'openai' ? 'https://api.openai.com/v1' : undefined));
+  if (!url) return null;
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return null;
+  }
 }
 
 /** The endpoint a provider config calls (used to bind its key to that host). */
@@ -163,7 +189,7 @@ export async function resolveChatRuntime(requestedModel?: string | null, fallbac
     model,
     apiKey: await resolveProviderApiKey(cfg.vaultSecret, providerEndpoint(cfg)),
     baseUrl: cfg.baseUrl || undefined,
-    providerKind: cfg.provider === 'custom' ? 'openai-compatible' : cfg.provider,
+    providerKind: isCompatibleProvider(cfg.provider) ? 'openai-compatible' : cfg.provider,
   };
 }
 
@@ -195,10 +221,14 @@ function endpointRoot(baseUrl: string | undefined, fallback: string): string {
   return b;
 }
 
-export async function listModels(kind: ProviderKind, providerConfig: ProviderConfig): Promise<ModelInfo[]> {
+/**
+ * List a chat provider's models. `apiKeyOverride` is a key the owner just typed
+ * (not saved yet); otherwise the provider's stored key is used.
+ */
+export async function listModels(kind: ProviderKind, providerConfig: ProviderConfig, apiKeyOverride?: string): Promise<ModelInfo[]> {
   if (kind !== 'chat') return [];
   const cfg = providerConfig as ChatProvider;
-  const key = await resolveProviderApiKey(cfg.vaultSecret, cfg.modelsUrl || providerEndpoint(cfg));
+  const key = apiKeyOverride || (await resolveProviderApiKey(cfg.vaultSecret, cfg.modelsUrl || providerEndpoint(cfg)));
 
   try {
     if (cfg.provider === 'anthropic') {

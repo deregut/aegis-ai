@@ -9,7 +9,7 @@ interface Secret { id: string; name: string }
 export default function McpPage() {
   const [list, setList] = useState<McpServer[]>([]);
   const [secrets, setSecrets] = useState<Secret[]>([]);
-  const [form, setForm] = useState({ name: '', url: '', headersSecretId: '' });
+  const [form, setForm] = useState({ name: '', url: '', token: '' });
   const [tools, setTools] = useState<Record<string, string>>({});
   const [err, setErr] = useState('');
 
@@ -20,8 +20,15 @@ export default function McpPage() {
     if (!form.name || !form.url) return;
     setErr('');
     try {
-      await api('/mcp', { method: 'POST', body: JSON.stringify({ name: form.name, url: form.url, transport: 'http', headersSecretId: form.headersSecretId || null }) });
-      setForm({ name: '', url: '', headersSecretId: '' });
+      let headersSecretId: string | null = null;
+      if (form.token.trim()) {
+        // Store the token encrypted, bound to this server's host.
+        const host = new URL(form.url).hostname;
+        const sec = await api<{ id: string }>('/secrets', { method: 'POST', body: JSON.stringify({ name: `mcp-${form.name}-${Date.now().toString(36)}`, kind: 'mcp', value: form.token.trim(), allowedDomains: [host] }) });
+        headersSecretId = sec.id;
+      }
+      await api('/mcp', { method: 'POST', body: JSON.stringify({ name: form.name, url: form.url, transport: 'http', headersSecretId }) });
+      setForm({ name: '', url: '', token: '' });
       load();
     } catch (e: any) {
       setErr(e.message);
@@ -48,10 +55,7 @@ export default function McpPage() {
         <div style={{ display: 'grid', gap: 10 }}>
           <Input placeholder="name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
           <Input placeholder={`${t('mcp.url')} (Streamable HTTP endpoint)`} value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
-          <Select value={form.headersSecretId} onChange={(e) => setForm({ ...form, headersSecretId: e.target.value })}>
-            <option value="">No auth</option>
-            {secrets.map((s) => <option key={s.id} value={s.id}>Bearer token from vault: {s.name}</option>)}
-          </Select>
+          <Input type="password" autoComplete="off" placeholder="Bearer token (optional)" value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} />
           <Button onClick={add}>{t('common.add')}</Button>
         </div>
       </Card>
