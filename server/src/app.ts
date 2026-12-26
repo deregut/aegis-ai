@@ -43,7 +43,8 @@ export function createApp(): Hono {
     c.header('x-request-id', id);
     const started = Date.now();
     await next();
-    if (c.req.path.startsWith('/api')) {
+    // Log API calls and page loads (skip hashed static assets to keep logs short).
+    if (!c.req.path.startsWith('/assets/')) {
       logger.info({ id, method: c.req.method, path: c.req.path, status: c.res.status, ms: Date.now() - started }, 'request');
     }
   });
