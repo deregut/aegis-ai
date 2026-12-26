@@ -1,12 +1,10 @@
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { t } from '../i18n';
 import { Button, Input } from '../components/ui';
 
 export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [err, setErr] = useState('');
-  const nav = useNavigate();
 
   const submit = async () => {
     try {
@@ -18,9 +16,11 @@ export default function LoginPage() {
       });
       if (!res.ok) {
         const b = await res.json().catch(() => ({}));
+        if (res.status === 429) throw new Error(`Too many attempts. Try again in ${Math.ceil((b.retryAfter ?? 900) / 60)} min.`);
         throw new Error(b.error ?? 'login failed');
       }
-      nav('/chat');
+      // full reload so the app re-checks the session
+      window.location.href = '/chat';
     } catch (e) {
       setErr((e as Error).message);
     }

@@ -1,36 +1,66 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Card, Stat, Button } from '../components/ui';
+import { Card, Stat, Button, Input } from '../components/ui';
+
+const usd = (v: unknown) => `$${Number(v ?? 0).toFixed(4)}`;
 
 export default function UsagePage() {
   const [usage, setUsage] = useState<any>(null);
   const [caps, setCaps] = useState({ daily: '', monthly: '', warningPct: '80' });
+  const [msg, setMsg] = useState('');
 
-  useEffect(() => {
+  const load = () => {
     api('/usage').then(setUsage).catch(() => {});
-    api('/spend-caps').then((c: any) => setCaps({ daily: c.daily ?? '', monthly: c.monthly ?? '', warningPct: c.warningPct ?? 80 })).catch(() => {});
-  }, []);
+    api('/spend-caps').then((c: any) => setCaps({ daily: String(c.daily ?? ''), monthly: String(c.monthly ?? ''), warningPct: String(c.warningPct ?? 80) })).catch(() => {});
+  };
+  useEffect(load, []);
 
   const saveCaps = async () => {
-    await api('/spend-caps', { method: 'PUT', body: JSON.stringify({ daily: caps.daily ? Number(caps.daily) : null, monthly: caps.monthly ? Number(caps.monthly) : null, warningPct: Number(caps.warningPct) }) });
+    setMsg('');
+    try {
+      await api('/spend-caps', { method: 'PUT', body: JSON.stringify({ daily: caps.daily === '' ? null : Number(caps.daily), monthly: caps.monthly === '' ? null : Number(caps.monthly), warningPct: Number(caps.warningPct) || 80 }) });
+      setMsg('Saved.');
+      load();
+    } catch (e: any) {
+      setMsg(e.message);
+    }
   };
 
   return (
     <div>
       <h2 style={{ marginTop: 0 }}>{t('usage.title')}</h2>
-      <div style={{ display: 'flex', gap: 12, marginBottom: 20 }}>
-        <Stat label="today (USD)" value={usage ? String(usage.today ?? 0) : '—'} />
-        <Stat label="month (USD)" value={usage ? String(usage.month ?? 0) : '—'} />
-        <Stat label="credits left" value={usage ? String(usage.creditsLeft ?? 0) : '—'} />
+      <div style={{ display: 'flex', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
+        <Stat label="today (USD, UTC day)" value={usage ? usd(usage.today) : '—'} />
+        <Stat label="this month (USD)" value={usage ? usd(usage.month) : '—'} />
+        <Stat label="last 30 days (USD)" value={usage ? usd(usage.total?.cost_usd) : '—'} />
       </div>
-      <Card title="Spend caps">
+      {usage?.warnings?.map((w: string) => <div key={w} style={{ color: usage.overCap ? '#f87171' : '#fbbf24', marginBottom: 8 }}>{w}</div>)}
+      <Card title="Spend caps (generation stops when reached)">
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <input placeholder={t('usage.dailyCap')} value={caps.daily} onChange={(e) => setCaps({ ...caps, daily: e.target.value })} style={{ width: 100, background: '#111827', border: '1px solid #1f2937', borderRadius: 8, padding: 8, color: '#e5e7eb' }} />
-          <input placeholder={t('usage.monthlyCap')} value={caps.monthly} onChange={(e) => setCaps({ ...caps, monthly: e.target.value })} style={{ width: 100, background: '#111827', border: '1px solid #1f2937', borderRadius: 8, padding: 8, color: '#e5e7eb' }} />
-          <input placeholder={t('usage.warningPct')} value={caps.warningPct} onChange={(e) => setCaps({ ...caps, warningPct: e.target.value })} style={{ width: 70, background: '#111827', border: '1px solid #1f2937', borderRadius: 8, padding: 8, color: '#e5e7eb' }} />
+          <Input placeholder={t('usage.dailyCap')} value={caps.daily} onChange={(e) => setCaps({ ...caps, daily: e.target.value })} style={{ width: 130 }} />
+          <Input placeholder={t('usage.monthlyCap')} value={caps.monthly} onChange={(e) => setCaps({ ...caps, monthly: e.target.value })} style={{ width: 130 }} />
+          <Input placeholder={t('usage.warningPct')} value={caps.warningPct} onChange={(e) => setCaps({ ...caps, warningPct: e.target.value })} style={{ width: 90 }} />
           <Button onClick={saveCaps}>{t('common.save')}</Button>
+          {msg && <span style={{ fontSize: 13, color: '#9ca3af' }}>{msg}</span>}
         </div>
+      </Card>
+      <Card title="By model (30 days)">
+        {(usage?.byModel ?? []).map((r: any) => (
+          <div key={r.model ?? 'unknown'} style={{ display: 'flex', fontSize: 13, color: '#cbd5e1', padding: '3px 0' }}>
+            <span style={{ flex: 1 }}>{r.model ?? '—'}</span>
+            <span style={{ width: 160, color: '#9ca3af' }}>{Number(r.prompt_tokens ?? 0).toLocaleString()} in / {Number(r.completion_tokens ?? 0).toLocaleString()} out</span>
+            <span style={{ width: 100, textAlign: 'right' }}>{usd(r.cost_usd)}</span>
+          </div>
+        ))}
+      </Card>
+      <Card title="By day">
+        {(usage?.byDay ?? []).map((r: any) => (
+          <div key={r.day} style={{ display: 'flex', fontSize: 13, color: '#cbd5e1', padding: '3px 0' }}>
+            <span style={{ flex: 1 }}>{r.day}</span>
+            <span style={{ width: 100, textAlign: 'right' }}>{usd(r.cost_usd)}</span>
+          </div>
+        ))}
       </Card>
     </div>
   );

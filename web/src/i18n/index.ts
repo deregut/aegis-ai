@@ -23,6 +23,7 @@ const catalog: Record<string, Record<string, string>> = {
     'nav.vault': 'Secrets Vault',
     'nav.panel': 'Management',
     'nav.backup': 'Backup',
+    'nav.settings': 'Settings',
 
     'chat.newConversation': 'New conversation',
     'chat.placeholder': 'Message Aegis AI…',
@@ -43,9 +44,9 @@ const catalog: Record<string, Record<string, string>> = {
     'projects.instructions': 'Instructions (system prompt)',
     'projects.defaultModel': 'Default model',
     'projects.permissionMode': 'Permission mode',
-    'projects.permission.allow': 'Allow all',
-    'projects.permission.ask': 'Ask',
-    'projects.permission.deny': 'Deny',
+    'projects.permission.readonly': 'Read-only (no side effects)',
+    'projects.permission.smart': 'Smart (approve risky tools)',
+    'projects.permission.root': 'Root (no approvals)',
 
     'files.upload': 'Upload',
     'files.versions': 'Versions',

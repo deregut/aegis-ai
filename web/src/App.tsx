@@ -15,6 +15,7 @@ import UsagePage from './pages/Usage';
 import VaultPage from './pages/Vault';
 import PanelPage from './pages/Panel';
 import BackupPage from './pages/Backup';
+import SettingsPage from './pages/Settings';
 import Layout from './components/Layout';
 
 export default function App() {
@@ -22,11 +23,13 @@ export default function App() {
   const loc = useLocation();
 
   useEffect(() => {
+    if (loc.pathname === '/login') {
+      setAuthed(false);
+      return;
+    }
     api('/auth/me')
       .then(() => setAuthed(true))
-      .catch(() => {
-        if (loc.pathname !== '/login') setAuthed(false);
-      });
+      .catch(() => setAuthed(false));
   }, []);
 
   if (authed === null) {
@@ -54,6 +57,7 @@ export default function App() {
         <Route path="vault" element={<VaultPage />} />
         <Route path="panel" element={<PanelPage />} />
         <Route path="backup" element={<BackupPage />} />
+        <Route path="settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/chat" />} />
     </Routes>

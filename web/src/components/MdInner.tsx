@@ -1,13 +1,55 @@
-import { memo, Suspense, lazy, useState, useEffect } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import rehypeHighlight from 'rehype-highlight';
+import 'katex/dist/katex.min.css';
 
-/** Lightweight wrapper that renders GitHub-flavored Markdown. Heavier
- *  highlight/KaTeX/Mermaid features are layered in by the Chat page. */
+/** Mermaid is large: loaded only when a ```mermaid block is rendered. */
+function Mermaid({ code }: { code: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    let cancelled = false;
+    import('mermaid')
+      .then(async ({ default: mermaid }) => {
+        mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' });
+        const { svg } = await mermaid.render(`m${Math.random().toString(36).slice(2)}`, code);
+        if (!cancelled && ref.current) ref.current.innerHTML = svg;
+      })
+      .catch((e) => !cancelled && setErr(String(e?.message ?? e)));
+    return () => {
+      cancelled = true;
+    };
+  }, [code]);
+  if (err) return <pre style={{ color: '#f87171' }}>{code}</pre>;
+  return <div ref={ref} />;
+}
+
 function MdInnerImpl({ children }: { children: string }) {
   return (
     <div className="markdown-body">
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{children}</ReactMarkdown>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex, [rehypeHighlight, { detect: true }]]}
+        components={{
+          code(props) {
+            const { className, children: c, ...rest } = props as any;
+            if (/language-mermaid/.test(className ?? '')) return <Mermaid code={String(c).replace(/\n$/, '')} />;
+            return (
+              <code className={className} {...rest}>
+                {c}
+              </code>
+            );
+          },
+          a(props) {
+            return <a {...props} target="_blank" rel="noopener noreferrer" />;
+          },
+        }}
+      >
+        {children}
+      </ReactMarkdown>
     </div>
   );
 }

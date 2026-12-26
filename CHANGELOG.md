@@ -1,0 +1,36 @@
+# Changelog
+
+## 1.1.0 — review fixes
+
+### Security
+- Denied approvals no longer execute the tool; only `approved` runs it. Expired/aborted approvals are marked `expired`.
+- SSRF: manual redirects re-checked per hop, credentials dropped across origins, full IPv4/IPv6 block list (IPv4-mapped, NAT64, 6to4, CGNAT, multicast…), timeouts and body caps; DNS-over-HTTPS on Workers.
+- Vault: domain binding is enforced for name, kind and id lookups; provider keys are only sent to their configured host; `http_request` output is scrubbed of the secrets it used.
+- `/api/auth/me` requires a session; login throttling (Postgres-backed); constant-time JWT check with pinned header; session revocation (password change, log out everywhere); single-owner guarantee; no default owner password; weak/placeholder env values rejected at startup.
+- Request validation (zod) on every route: no mass assignment, UUID checks, reserved settings protected, upload keys restricted to `files/` and verified in storage, restore requires explicit confirmation.
+- API tokens for MCP/A2A clients with a configurable permission cap; nested agent calls can't escalate, are depth-limited and cycle-checked; CSRF guard for cookie sessions.
+
+### Data integrity
+- Raw SQL results read via `rows` everywhere (memory recall, KB search, usage, caps and status were silently empty).
+- Backup/restore rewritten: correct format, type-aware values, one transaction (a failed restore changes nothing), v1 backups still readable.
+- Schema merged into one idempotent migration (`0001_schema.sql`) that also upgrades old databases; any embedding dimension supported with per-dimension HNSW indexes; transactional migration runner that understands comments and dollar quoting.
+- Folder rename/delete scoped to the project, LIKE wildcards escaped, files inside soft-deleted.
+
+### Agent / chat
+- Tool calling fixed for OpenAI (fragments by index), Anthropic (`input_json_delta`) and Gemini (tool names, `thoughtSignature`, thought parts); correct system prompt and token params; usage and stop reasons reported.
+- Engine: one assistant message per step, connected message tree, branch-safe compression, spend caps enforced before every step, abort on disconnect, agent instructions/model/mode applied, invalid tool JSON reported to the model.
+- Scheduler: once-schedules run once, slots advance before execution, payload prompts actually run (Node, Workers, Vercel, Netlify), fast DST-correct cron with validation.
+- Tasks are claimed atomically and executed; group chats can step (round robin / moderator / mention); A2A replies no longer duplicated.
+- MCP client sessions, protocol header, SSE parsing, remote tools exposed to the model; MCP server batches and permission caps.
+- New/working tools: web_search (Tavily/Brave/Serper), file_write/edit/delete, real file_read, ask_user, per-conversation todo; usage recorded for every paid call.
+
+### Deployment
+- Cloudflare Workers boots (no env/process access at import time; Static Assets; valid cron). Vercel and Netlify routing, SPA fallback, cron and function limits fixed.
+- Dockerfile added; root lockfile; Node graceful shutdown.
+
+### Web
+- New chat: first message works, branches/regenerate/edit, inline approvals and questions, model/mode/agent pickers, export.
+- Uploads work (correct key and Content-Type), file versions/restore, KB ingest, memory scopes, skills editor, schedules form, console (agents, tasks, approvals, group chats), Settings page (providers, search, image, permissions, password), API tokens, PWA fixes, code highlighting/KaTeX/Mermaid.
+
+### Tests
+- Unit tests no longer need a database; regression tests for every fix above; `npm run test:integration` runs against real Postgres (PGlite + pgvector).

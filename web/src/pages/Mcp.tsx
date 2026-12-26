@@ -1,21 +1,44 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { t } from '../i18n';
-import { Button, Input, Card } from '../components/ui';
+import { Button, Input, Card, Select } from '../components/ui';
 
-interface McpServer { id: string; name: string; transport: string; url: string; status?: string; }
+interface McpServer { id: string; name: string; transport: string; url: string; headersSecretId?: string | null; enabled: boolean }
+interface Secret { id: string; name: string }
 
 export default function McpPage() {
   const [list, setList] = useState<McpServer[]>([]);
-  const [form, setForm] = useState({ name: '', transport: 'http', url: '' });
+  const [secrets, setSecrets] = useState<Secret[]>([]);
+  const [form, setForm] = useState({ name: '', url: '', headersSecretId: '' });
+  const [tools, setTools] = useState<Record<string, string>>({});
+  const [err, setErr] = useState('');
 
   const load = () => api<McpServer[]>('/mcp').then(setList).catch(() => {});
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); api<Secret[]>('/secrets').then(setSecrets).catch(() => {}); }, []);
 
   const add = async () => {
-    if (!form.name) return;
-    await api('/mcp', { method: 'POST', body: JSON.stringify(form) });
-    setForm({ name: '', transport: 'http', url: '' }); load();
+    if (!form.name || !form.url) return;
+    setErr('');
+    try {
+      await api('/mcp', { method: 'POST', body: JSON.stringify({ name: form.name, url: form.url, transport: 'http', headersSecretId: form.headersSecretId || null }) });
+      setForm({ name: '', url: '', headersSecretId: '' });
+      load();
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  };
+  const listTools = async (s: McpServer) => {
+    setTools((p) => ({ ...p, [s.id]: '…' }));
+    try {
+      const r = await api<{ name: string; description?: string }[]>(`/mcp/servers/${s.id}/tools`);
+      setTools((p) => ({ ...p, [s.id]: r.map((x) => `• ${x.name}${x.description ? ` — ${x.description}` : ''}`).join('\n') || '(no tools)' }));
+    } catch (e: any) {
+      setTools((p) => ({ ...p, [s.id]: `error: ${e.message}` }));
+    }
+  };
+  const toggle = async (s: McpServer) => {
+    await api(`/mcp/servers/${s.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !s.enabled }) });
+    load();
   };
 
   return (
@@ -24,19 +47,30 @@ export default function McpPage() {
       <Card title={t('mcp.addServer')}>
         <div style={{ display: 'grid', gap: 10 }}>
           <Input placeholder="name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-          <select value={form.transport} onChange={(e) => setForm({ ...form, transport: e.target.value })} style={{ background: '#111827', border: '1px solid #1f2937', borderRadius: 8, padding: 8, color: '#e5e7eb' }}>
-            <option value="http">HTTP (Streamable)</option>
-            <option value="sse">SSE</option>
-          </select>
-          <Input placeholder={t('mcp.url')} value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
+          <Input placeholder={`${t('mcp.url')} (Streamable HTTP endpoint)`} value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
+          <Select value={form.headersSecretId} onChange={(e) => setForm({ ...form, headersSecretId: e.target.value })}>
+            <option value="">No auth</option>
+            {secrets.map((s) => <option key={s.id} value={s.id}>Bearer token from vault: {s.name}</option>)}
+          </Select>
           <Button onClick={add}>{t('common.add')}</Button>
         </div>
       </Card>
+      {err && <div style={{ color: '#f87171', marginBottom: 8 }}>{err}</div>}
+      <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12 }}>
+        Tools of enabled servers are offered to the model as mcp__server__tool and always require approval in smart mode.
+      </div>
       {list.map((s) => (
         <Card key={s.id} title={s.name}
-          actions={<Button variant="danger" onClick={async () => { await api(`/mcp/${s.id}`, { method: 'DELETE' }); load(); }}>{t('common.delete')}</Button>}
+          actions={
+            <>
+              <Button variant="ghost" onClick={() => listTools(s)}>Tools</Button>
+              <Button variant="ghost" onClick={() => toggle(s)}>{s.enabled ? 'enabled' : 'disabled'}</Button>
+              <Button variant="danger" onClick={async () => { await api(`/mcp/${s.id}`, { method: 'DELETE' }); load(); }}>{t('common.delete')}</Button>
+            </>
+          }
         >
-          <div style={{ fontSize: 13, color: '#9ca3af' }}>{s.transport} · {s.url}</div>
+          <div style={{ fontSize: 13, color: '#9ca3af' }}>{s.url}</div>
+          {tools[s.id] && <pre style={{ fontSize: 12, color: '#cbd5e1', whiteSpace: 'pre-wrap' }}>{tools[s.id]}</pre>}
         </Card>
       ))}
     </div>

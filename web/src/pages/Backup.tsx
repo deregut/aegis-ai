@@ -3,32 +3,47 @@ import { api, apiDownload } from '../api/client';
 import { t } from '../i18n';
 import { Button, Card } from '../components/ui';
 
+interface B { id: string; createdAt: string; size?: number; status: string }
+
 export default function BackupPage() {
-  const [backups, setBackups] = useState<{ id: string; createdAt: string; size?: number }[]>([]);
-  const load = () => api<typeof backups>('/backups').then(setBackups).catch(() => {});
+  const [backups, setBackups] = useState<B[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const load = () => api<B[]>('/backups').then(setBackups).catch(() => {});
   useEffect(() => { load(); }, []);
 
-  const create = async () => { await api('/backups', { method: 'POST' }); load(); };
-  const restore = async (id: string) => {
+  const run = async (f: () => Promise<string>) => {
+    setBusy(true);
+    setMsg('');
+    try { setMsg(await f()); } catch (e: any) { setMsg(`Error: ${e.message}`); } finally { setBusy(false); load(); }
+  };
+  const create = () => run(async () => { await api('/backups', { method: 'POST', body: '{}' }); return 'Backup created.'; });
+  const restore = (id: string) => {
     if (!confirm(t('backup.confirm'))) return;
-    await api(`/backups/${id}/restore`, { method: 'POST' });
-    alert('restored');
+    run(async () => {
+      const r = await api<{ restored: Record<string, number> }>(`/backups/${id}/restore`, { method: 'POST', body: JSON.stringify({ confirm: true }) });
+      return `Restored ${Object.values(r.restored).reduce((a, b) => a + b, 0)} rows. Reload the page to see the restored data.`;
+    });
   };
 
   return (
     <div>
       <h2 style={{ marginTop: 0 }}>{t('nav.backup')}</h2>
-      <Button onClick={create} style={{ marginBottom: 16 }}>{t('backup.create')}</Button>
+      <Button onClick={create} disabled={busy} style={{ marginBottom: 16 }}>{busy ? t('common.loading') : t('backup.create')}</Button>
+      <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12 }}>
+        Backups contain all data; secrets stay encrypted and can only be restored with the same ENCRYPTION_KEY. Restore replaces everything atomically: if anything fails, nothing changes.
+      </div>
+      {msg && <div style={{ color: msg.startsWith('Error') ? '#f87171' : '#4ade80', marginBottom: 12 }}>{msg}</div>}
       {backups.map((b) => (
         <Card key={b.id} title={new Date(b.createdAt).toLocaleString()}
           actions={
             <>
               <Button variant="ghost" onClick={() => apiDownload(`/backups/${b.id}/download`)}>{t('common.download')}</Button>
-              <Button variant="danger" onClick={() => restore(b.id)}>{t('backup.restore')}</Button>
+              <Button variant="danger" disabled={busy} onClick={() => restore(b.id)}>{t('backup.restore')}</Button>
             </>
           }
         >
-          <div style={{ fontSize: 12, color: '#6b7280' }}>{b.size ? (b.size / 1024).toFixed(1) + ' KB' : ''}</div>
+          <div style={{ fontSize: 12, color: '#6b7280' }}>{b.size ? (b.size / 1024).toFixed(1) + ' KB' : ''} · {b.status}</div>
         </Card>
       ))}
     </div>

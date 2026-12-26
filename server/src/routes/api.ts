@@ -478,7 +478,19 @@ const kbCreate = z.object({ name: z.string().min(1).max(200).default('KB'), proj
 const listKbs = async (c: Context) => {
   const projectId = c.req.query('projectId');
   const where = projectId && UUID_RE.test(projectId) ? eq(schema.knowledgeBases.projectId, projectId) : undefined;
-  return c.json(await db.select().from(schema.knowledgeBases).where(where));
+  const rows = await db
+    .select({
+      id: schema.knowledgeBases.id,
+      name: schema.knowledgeBases.name,
+      projectId: schema.knowledgeBases.projectId,
+      embeddingDim: schema.knowledgeBases.embeddingDim,
+      createdAt: schema.knowledgeBases.createdAt,
+      chunkCount: sql<number>`(SELECT count(*)::int FROM knowledge_chunks k WHERE k.kb_id = ${schema.knowledgeBases.id})`,
+    })
+    .from(schema.knowledgeBases)
+    .where(where)
+    .orderBy(asc(schema.knowledgeBases.name));
+  return c.json(rows);
 };
 const createKb = async (c: Context) => {
   const b = await body(c, kbCreate);

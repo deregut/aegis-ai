@@ -15,6 +15,7 @@ const NAV = [
   ['vault', 'nav.vault'],
   ['panel', 'nav.panel'],
   ['backup', 'nav.backup'],
+  ['settings', 'nav.settings'],
 ] as const;
 
 export default function Layout() {

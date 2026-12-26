@@ -1,21 +1,84 @@
-export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(`/api${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
-    credentials: 'include',
-    ...options,
-  });
-  if (!res.ok) {
-    if (res.status === 401) {
-      window.location.href = '/login';
-      throw new Error('unauthorized');
-    }
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.error ?? `HTTP ${res.status}`);
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
   }
-  if (res.status === 204) return undefined as T;
-  return res.json() as Promise<T>;
 }
 
+export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    credentials: 'include',
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
+  });
+  if (!res.ok) {
+    if (res.status === 401 && !location.pathname.startsWith('/login')) {
+      location.href = '/login';
+      throw new ApiError(401, 'unauthorized');
+    }
+    const body = await res.json().catch(() => ({}));
+    const detail = Array.isArray(body.issues) ? `: ${body.issues.join('; ')}` : '';
+    throw new ApiError(res.status, (body.error ?? `HTTP ${res.status}`) + detail);
+  }
+  if (res.status === 204) return undefined as T;
+  const ct = res.headers.get('content-type') ?? '';
+  return (ct.includes('json') ? res.json() : res.text()) as Promise<T>;
+}
+
+/** Fetch a text endpoint (e.g. SKILL.md). */
+export async function apiText(path: string): Promise<string> {
+  const res = await fetch(`/api${path}`, { credentials: 'include' });
+  if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`);
+  return res.text();
+}
+
+/** Open a download in a new tab (the session cookie is sent with the navigation). */
 export function apiDownload(path: string) {
-  window.open(`/api${path}`, '_blank');
+  window.open(`/api${path}`, '_blank', 'noopener');
+}
+
+/** Read a Server-Sent Events response, calling onEvent for each JSON `data:` payload. */
+export async function readEvents(res: Response, onEvent: (ev: any) => void): Promise<void> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let data: string[] = [];
+  const flush = () => {
+    if (!data.length) return;
+    const raw = data.join('\n');
+    data = [];
+    try {
+      onEvent(JSON.parse(raw));
+    } catch {
+      /* ignore malformed event */
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).replace(/\r$/, '');
+      buf = buf.slice(idx + 1);
+      if (line === '') flush();
+      else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    }
+  }
+  flush();
+}
+
+/** Upload a browser File through a presigned PUT and register it. */
+export async function uploadFile(file: File, opts: { projectId?: string | null; path?: string } = {}) {
+  const contentType = file.type || 'application/octet-stream';
+  const { url, key } = await api<{ url: string; key: string }>('/files/presign', {
+    method: 'POST',
+    body: JSON.stringify({ filename: file.name, contentType }),
+  });
+  const put = await fetch(url, { method: 'PUT', body: file, headers: { 'Content-Type': contentType } });
+  if (!put.ok) throw new Error(`upload to storage failed (HTTP ${put.status}); check the bucket CORS policy`);
+  return api('/files/complete', {
+    method: 'POST',
+    body: JSON.stringify({ key, filename: file.name, projectId: opts.projectId || null, path: opts.path, mime: contentType }),
+  });
 }

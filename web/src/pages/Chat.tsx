@@ -1,179 +1,354 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { api } from '../api/client';
+import { api, apiDownload, readEvents } from '../api/client';
 import { t } from '../i18n';
-import { Button, Input } from '../components/ui';
+import { Button, Select, Textarea } from '../components/ui';
 import MdInner from '../components/MdInner';
 import { ToolCard, type ToolCallState } from '../components/ToolCard';
+import { ApprovalItem, type Approval } from '../components/Approvals';
 
-interface Conv { id: string; title: string; projectId?: string | null; }
-interface Msg { id: string; parentId?: string | null; role: string; content: string; reasoning?: string | null; toolCalls?: any[] | null; toolCallId?: string | null; }
+interface Conv { id: string; title: string; projectId?: string | null }
+interface Msg {
+  id: string;
+  parentId: string | null;
+  role: string;
+  content: string;
+  reasoning?: string | null;
+  toolCalls?: { id: string; name: string; arguments: string }[] | null;
+  toolCallId?: string | null;
+  toolName?: string | null;
+  orderNum: number;
+}
+interface Project { id: string; name: string }
+interface Agent { id: string; name: string }
 
-type EV =
-  | { type: 'user_message'; id: string; content: string }
-  | { type: 'assistant_message'; id: string; content: string }
-  | { type: 'delta'; text: string }
-  | { type: 'reasoning'; text: string }
-  | { type: 'tool_call'; id: string; name: string; arguments: string }
-  | { type: 'tool_start'; toolCallId: string; name: string }
-  | { type: 'tool_result'; toolCallId: string; name: string; content: string; ok: boolean }
-  | { type: 'content'; text: string }
-  | { type: 'error'; message: string };
+/** children by parent, newest last */
+function childrenOf(all: Msg[]) {
+  const map = new Map<string | null, Msg[]>();
+  for (const m of all) {
+    const k = m.parentId ?? null;
+    if (!map.has(k)) map.set(k, []);
+    map.get(k)!.push(m);
+  }
+  for (const list of map.values()) list.sort((a, b) => a.orderNum - b.orderNum);
+  return map;
+}
+
+/** Follow the newest child until a leaf. */
+function newestLeaf(id: string, kids: Map<string | null, Msg[]>): string {
+  let cur = id;
+  const seen = new Set<string>();
+  for (;;) {
+    if (seen.has(cur)) return cur;
+    seen.add(cur);
+    const next = kids.get(cur);
+    if (!next?.length) return cur;
+    cur = next[next.length - 1].id;
+  }
+}
+
+function chainTo(leaf: string | null, all: Msg[]): Msg[] {
+  const byId = new Map(all.map((m) => [m.id, m]));
+  const out: Msg[] = [];
+  const seen = new Set<string>();
+  let cur = leaf ? byId.get(leaf) : undefined;
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    out.push(cur);
+    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+  }
+  return out.reverse();
+}
 
 export default function ChatPage() {
   const { conversationId: routeId } = useParams();
   const nav = useNavigate();
   const [convos, setConvos] = useState<Conv[]>([]);
-  const [messages, setMessages] = useState<Msg[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [all, setAll] = useState<Msg[]>([]);
+  const [leaf, setLeaf] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState('');
-  const toolRef = useRef<Map<string, ToolCallState>>(new Map());
-  const [, force] = useState(0);
+  const [notice, setNotice] = useState('');
+  const [model, setModel] = useState('');
+  const [mode, setMode] = useState('');
+  const [agentId, setAgentId] = useState('');
+  const [newProjectId, setNewProjectId] = useState('');
+  const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [toolState, setToolState] = useState<Record<string, ToolCallState['status']>>({});
   const abortRef = useRef<AbortController | null>(null);
+  /** Conversation we just created and are streaming into: don't reload it on route change. */
+  const freshConvRef = useRef<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
 
-  const loadConv = useCallback(async (id: string) => {
+  const refreshConvos = useCallback(() => api<Conv[]>('/conversations').then(setConvos).catch(() => {}), []);
+
+  const loadConv = useCallback(async (id: string, preferLeaf?: string | null) => {
     const rows = await api<Msg[]>(`/conversations/${id}/messages`);
-    setMessages(rows);
+    setAll(rows);
+    if (preferLeaf && rows.some((r) => r.id === preferLeaf)) setLeaf(preferLeaf);
+    else {
+      const newest = [...rows].sort((a, b) => b.orderNum - a.orderNum)[0];
+      setLeaf(newest?.id ?? null);
+    }
   }, []);
 
   useEffect(() => {
-    api<Conv[]>('/conversations').then(setConvos).catch(() => {});
-  }, []);
+    refreshConvos();
+    api<Project[]>('/projects').then(setProjects).catch(() => {});
+    api<{ items: Agent[] }>('/agents').then((r) => setAgents(r.items)).catch(() => {});
+  }, [refreshConvos]);
 
   useEffect(() => {
-    if (routeId) loadConv(routeId);
-    else setMessages([]);
-  }, [routeId]);
+    if (routeId && routeId === freshConvRef.current) return;
+    setError('');
+    setNotice('');
+    if (routeId) loadConv(routeId).catch((e) => setError(String(e.message ?? e)));
+    else {
+      setAll([]);
+      setLeaf(null);
+    }
+  }, [routeId, loadConv]);
 
-  const newConv = async () => {
-    const c = await api<Conv>('/conversations', { method: 'POST', body: JSON.stringify({}) });
+  // Pending approvals / questions for this conversation (polled while a turn runs).
+  useEffect(() => {
+    if (!streaming || !routeId) {
+      setApprovals([]);
+      return;
+    }
+    const tick = () =>
+      api<{ items: Approval[] }>('/approvals')
+        .then((r) => setApprovals(r.items.filter((a) => a.conversationId === routeId)))
+        .catch(() => {});
+    tick();
+    const iv = setInterval(tick, 2000);
+    return () => clearInterval(iv);
+  }, [streaming, routeId]);
+
+  const kids = useMemo(() => childrenOf(all), [all]);
+  const chain = useMemo(() => chainTo(leaf, all), [leaf, all]);
+  const toolResults = useMemo(() => {
+    const m = new Map<string, Msg>();
+    for (const r of all) if (r.role === 'tool' && r.toolCallId) m.set(r.toolCallId, r);
+    return m;
+  }, [all]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: 'end' });
+  }, [chain.length, streaming]);
+
+  const ensureConversation = async (): Promise<string> => {
+    if (routeId) return routeId;
+    const c = await api<Conv>('/conversations', { method: 'POST', body: JSON.stringify({ projectId: newProjectId || null }) });
     setConvos((p) => [c, ...p]);
-    nav(`/chat/${c.id}`);
+    freshConvRef.current = c.id;
+    nav(`/chat/${c.id}`, { replace: true });
+    return c.id; // use the id directly: the route param updates asynchronously
   };
+
+  /** Stream a turn from any chat endpoint, applying events to local state. */
+  const stream = async (convId: string, path: string, body: Record<string, unknown>) => {
+    setStreaming(true);
+    setError('');
+    setNotice('');
+    setToolState({});
+    const abort = new AbortController();
+    abortRef.current = abort;
+    let current: string | null = null;
+    let finalLeaf: string | null = null;
+    const patch = (id: string, f: (m: Msg) => Msg) => setAll((p) => p.map((m) => (m.id === id ? f(m) : m)));
+    try {
+      const res = await fetch(`/api${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(body),
+        signal: abort.signal,
+      });
+      if (!res.ok || !res.body) {
+        const b = await res.json().catch(() => ({}));
+        throw new Error(b.error ?? `HTTP ${res.status}`);
+      }
+      await readEvents(res, (ev) => {
+        switch (ev.type) {
+          case 'user_message':
+            setAll((p) => [...p.filter((m) => !m.id.startsWith('tmp-')), { id: ev.id, parentId: ev.parentId ?? null, role: 'user', content: ev.content, orderNum: Number.MAX_SAFE_INTEGER - 3 }]);
+            setLeaf(ev.id);
+            break;
+          case 'assistant_start':
+            current = ev.id;
+            setAll((p) => [...p, { id: ev.id, parentId: ev.parentId, role: 'assistant', content: '', reasoning: '', toolCalls: [], orderNum: Number.MAX_SAFE_INTEGER - 2 }]);
+            setLeaf(ev.id);
+            break;
+          case 'delta':
+            if (current) patch(current, (m) => ({ ...m, content: m.content + ev.text }));
+            break;
+          case 'reasoning':
+            if (current) patch(current, (m) => ({ ...m, reasoning: (m.reasoning ?? '') + ev.text }));
+            break;
+          case 'tool_call':
+            if (current) patch(current, (m) => ({ ...m, toolCalls: [...(m.toolCalls ?? []), { id: ev.id, name: ev.name, arguments: ev.arguments }] }));
+            setToolState((s) => ({ ...s, [ev.id]: 'pending' }));
+            break;
+          case 'tool_start':
+            setToolState((s) => ({ ...s, [ev.toolCallId]: 'running' }));
+            break;
+          case 'tool_result':
+            setToolState((s) => ({ ...s, [ev.toolCallId]: ev.ok ? 'done' : 'error' }));
+            setAll((p) => [...p, { id: ev.messageId, parentId: null, role: 'tool', content: ev.content, toolCallId: ev.toolCallId, toolName: ev.name, orderNum: Number.MAX_SAFE_INTEGER - 1 }]);
+            break;
+          case 'notice':
+            setNotice(ev.message);
+            break;
+          case 'error':
+            setError(ev.message);
+            break;
+          case 'done':
+            finalLeaf = ev.leafId;
+            break;
+        }
+      });
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') setError(String(e?.message ?? e));
+    } finally {
+      setStreaming(false);
+      abortRef.current = null;
+      await loadConv(convId, finalLeaf ?? current).catch(() => {});
+      refreshConvos();
+    }
+  };
+
+  const options = () => ({
+    ...(model ? { model } : {}),
+    ...(mode ? { mode } : {}),
+    ...(agentId ? { agentId } : {}),
+  });
 
   const send = async () => {
     const text = input.trim();
     if (!text || streaming) return;
-    if (!routeId) {
-      const c = await api<Conv>('/conversations', { method: 'POST', body: JSON.stringify({}) });
-      setConvos((p) => [c, ...p]);
-      nav(`/chat/${c.id}`, { replace: true });
-      await new Promise((r) => setTimeout(r, 100));
-      if (routeId) return;
-    }
-    const convId = routeId!;
-    const lastMsg = messages[messages.length - 1];
-    const parentId = lastMsg ? lastMsg.id : null;
-    const userMsg: Msg = { id: 'tmp-' + Date.now(), parentId, role: 'user', content: text };
-    setMessages((p) => [...p, userMsg]);
-    setInput('');
-    setStreaming(true);
-    setError('');
-    toolRef.current.clear();
-    const abort = new AbortController();
-    abortRef.current = abort;
-
-    const res = await fetch(`/api/chat/${convId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ content: text, parentId }),
-      signal: abort.signal,
-    });
-    if (!res.ok || !res.body) { setError('request failed'); setStreaming(false); return; }
-
-    let asstId = 'tmp-assist';
-    let asstContent = '';
-    let asstReasoning = '';
-    const toolOrder: string[] = [];
-
-    const flushAssistant = () => {
-      setMessages((p) => {
-        const idx = p.findIndex((m) => m.id === asstId);
-        if (idx < 0) return [...p, { id: asstId, parentId: userMsg.id, role: 'assistant', content: asstContent, reasoning: asstReasoning || null, toolCalls: [...toolRef.current.values()].map((tc) => ({ id: tc.id, name: tc.name, arguments: tc.arguments })) }];
-        const copy = [...p];
-        copy[idx] = { ...copy[idx], content: asstContent, reasoning: asstReasoning || null, toolCalls: [...toolRef.current.values()].map((tc) => ({ id: tc.id, name: tc.name, arguments: tc.arguments })) };
-        return copy;
-      });
-    };
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
-          if (!line.startsWith('data:')) continue;
-          const raw = line.slice(5).trim();
-          if (!raw) continue;
-          let ev: EV;
-          try { ev = JSON.parse(raw); } catch { continue; }
-          if (ev.type === 'delta') {
-            asstContent += ev.text;
-            flushAssistant();
-          } else if (ev.type === 'reasoning') {
-            asstReasoning += ev.text;
-            flushAssistant();
-          } else if (ev.type === 'tool_call') {
-            const cur = toolRef.current.get(ev.id);
-            if (cur) cur.arguments += ev.arguments;
-            else { toolRef.current.set(ev.id, { id: ev.id, name: ev.name, arguments: ev.arguments, status: 'pending' }); toolOrder.push(ev.id); }
-            force((n) => n + 1);
-          } else if (ev.type === 'tool_start') {
-            const c = toolRef.current.get(ev.toolCallId);
-            if (c) { c.status = 'running'; force((n) => n + 1); }
-          } else if (ev.type === 'tool_result') {
-            const c = toolRef.current.get(ev.toolCallId);
-            if (c) { c.status = ev.ok ? 'done' : 'error'; c.result = ev.content; force((n) => n + 1); }
-          } else if (ev.type === 'assistant_message') {
-            asstId = ev.id;
-          } else if (ev.type === 'error') {
-            setError(ev.message);
-          }
-        }
-      }
+      const convId = await ensureConversation();
+      setInput('');
+      const parentId = leaf && !leaf.startsWith('tmp-') ? leaf : null;
+      setAll((p) => [...p, { id: `tmp-${Date.now()}`, parentId, role: 'user', content: text, orderNum: Number.MAX_SAFE_INTEGER - 4 }]);
+      await stream(convId, `/chat/${convId}`, { content: text, parentId, ...options() });
     } catch (e: any) {
-      if (e.name !== 'AbortError') setError('stream error');
-    } finally {
-      flushAssistant();
-      setStreaming(false);
-      api<Conv[]>('/conversations').then(setConvos).catch(() => {});
+      setError(String(e?.message ?? e));
     }
   };
 
-  const stop = () => abortRef.current?.abort();
+  const regenerate = (messageId: string) => routeId && stream(routeId, `/conversations/${routeId}/regenerate`, { messageId, ...options() });
+  const edit = (messageId: string, content: string) => routeId && stream(routeId, `/conversations/${routeId}/edit`, { messageId, content, ...options() });
+
+  const switchSibling = (m: Msg, dir: -1 | 1) => {
+    const sibs = (kids.get(m.parentId ?? null) ?? []).filter((s) => s.role === m.role);
+    const i = sibs.findIndex((s) => s.id === m.id);
+    const next = sibs[i + dir];
+    if (next) setLeaf(newestLeaf(next.id, kids));
+  };
+
+  const removeConv = async (id: string) => {
+    if (!confirm('Delete this conversation?')) return;
+    await api(`/conversations/${id}`, { method: 'DELETE' });
+    if (id === routeId) nav('/chat');
+    refreshConvos();
+  };
+
+  const visible = chain.filter((m) => m.role !== 'tool');
+  const lastAssistant = [...visible].reverse().find((m) => m.role === 'assistant');
 
   return (
     <div style={{ display: 'flex', height: '100%', gap: 16 }}>
       <aside style={{ width: 260, borderRight: '1px solid #1f2937', paddingRight: 16, overflowY: 'auto' }}>
-        <Button variant="ghost" onClick={newConv} style={{ width: '100%', marginBottom: 10 }}>{t('chat.newConversation')}</Button>
+        <Button variant="ghost" onClick={() => nav('/chat')} style={{ width: '100%', marginBottom: 10 }}>
+          {t('chat.newConversation')}
+        </Button>
         {convos.map((c) => (
-          <div key={c.id} onClick={() => nav(`/chat/${c.id}`)} style={{ padding: '8px 10px', borderRadius: 8, cursor: 'pointer', background: c.id === routeId ? '#1f2937' : 'transparent', marginBottom: 4, fontSize: 13, color: '#d1d5db' }}>
-            {c.title}
+          <div
+            key={c.id}
+            onClick={() => nav(`/chat/${c.id}`)}
+            style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 10px', borderRadius: 8, cursor: 'pointer', background: c.id === routeId ? '#1f2937' : 'transparent', marginBottom: 4, fontSize: 13, color: '#d1d5db' }}
+          >
+            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
+            <button title="Delete" onClick={(e) => { e.stopPropagation(); removeConv(c.id); }} style={{ background: 'none', border: 'none', color: '#6b7280', cursor: 'pointer' }}>×</button>
           </div>
         ))}
       </aside>
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-        <div style={{ flex: 1, overflowY: 'auto', padding: '8px 4px' }}>
-          {!routeId && <div style={{ color: '#6b7280', textAlign: 'center', marginTop: 60 }}>{t('chat.noConversation')}</div>}
-          {messages.map((m, i) => (
-            <MessageRow key={m.id} m={m} index={i} />
-          ))}
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+        <div style={{ display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          {!routeId && (
+            <Select value={newProjectId} onChange={(e) => setNewProjectId(e.target.value)} style={{ width: 180 }}>
+              <option value="">No project</option>
+              {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </Select>
+          )}
+          <input list="models" placeholder="model (default)" value={model} onChange={(e) => setModel(e.target.value)} style={{ background: '#111827', border: '1px solid #1f2937', borderRadius: 8, padding: '6px 10px', color: '#e5e7eb', width: 180 }} />
+          <datalist id="models">
+            {['gpt-5.1', 'gpt-5-mini', 'claude-sonnet-4-5', 'claude-opus-4-5', 'gemini-3-pro-preview', 'gemini-2.5-flash'].map((m) => <option key={m} value={m} />)}
+          </datalist>
+          <Select value={mode} onChange={(e) => setMode(e.target.value)} style={{ width: 170 }}>
+            <option value="">mode: project default</option>
+            <option value="readonly">readonly</option>
+            <option value="smart">smart (approve risky tools)</option>
+            <option value="root">root (no approvals)</option>
+          </Select>
+          <Select value={agentId} onChange={(e) => setAgentId(e.target.value)} style={{ width: 160 }}>
+            <option value="">no agent</option>
+            {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </Select>
+          {routeId && (
+            <Button variant="ghost" onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)} style={{ marginLeft: 'auto' }}>
+              {t('chat.exportMarkdown')}
+            </Button>
+          )}
         </div>
+        <div style={{ flex: 1, overflowY: 'auto', padding: '8px 4px' }}>
+          {!routeId && !visible.length && <div style={{ color: '#6b7280', textAlign: 'center', marginTop: 60 }}>{t('chat.noConversation')}</div>}
+          {visible.map((m) => {
+            const sibs = (kids.get(m.parentId ?? null) ?? []).filter((s) => s.role === m.role && !s.id.startsWith('tmp-'));
+            return (
+              <MessageRow
+                key={m.id}
+                m={m}
+                toolResults={toolResults}
+                toolState={toolState}
+                siblings={{ index: sibs.findIndex((s) => s.id === m.id), count: sibs.length }}
+                onPrev={() => switchSibling(m, -1)}
+                onNext={() => switchSibling(m, 1)}
+                onRegenerate={!streaming && m.id === lastAssistant?.id ? () => regenerate(m.id) : undefined}
+                onEdit={!streaming && m.role === 'user' && !m.id.startsWith('tmp-') ? (c) => edit(m.id, c) : undefined}
+              />
+            );
+          })}
+          {streaming && <div style={{ color: '#6b7280', fontSize: 13 }}>{t('chat.thinking')}</div>}
+          {approvals.map((a) => (
+            <ApprovalItem key={a.id} a={a} onDone={() => setApprovals((p) => p.filter((x) => x.id !== a.id))} />
+          ))}
+          <div ref={bottomRef} />
+        </div>
+        {notice && <div style={{ color: '#fbbf24', fontSize: 13, marginBottom: 8 }}>{notice}</div>}
         {error && <div style={{ color: '#f87171', fontSize: 13, marginBottom: 8 }}>{error}</div>}
-        <div style={{ display: 'flex', gap: 8, borderTop: '1px solid #1f2937', paddingTop: 12 }}>
-          <Input value={input} onChange={(e) => setInput(e.target.value)} placeholder={t('chat.placeholder')} onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && send()} disabled={streaming} />
+        <div style={{ display: 'flex', gap: 8, borderTop: '1px solid #1f2937', paddingTop: 12, alignItems: 'flex-end' }}>
+          <Textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder={t('chat.placeholder')}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                send();
+              }
+            }}
+            disabled={streaming}
+            style={{ minHeight: 44, maxHeight: 200 }}
+          />
           {streaming ? (
-            <Button variant="danger" onClick={stop}>{t('chat.stop')}</Button>
+            <Button variant="danger" onClick={() => abortRef.current?.abort()}>{t('chat.stop')}</Button>
           ) : (
-            <Button onClick={send}>{t('chat.send')}</Button>
+            <Button onClick={send} disabled={!input.trim()}>{t('chat.send')}</Button>
           )}
         </div>
       </div>
@@ -181,33 +356,77 @@ export default function ChatPage() {
   );
 }
 
-function MessageRow({ m }: { m: Msg; index: number }) {
+function MessageRow(props: {
+  m: Msg;
+  toolResults: Map<string, Msg>;
+  toolState: Record<string, ToolCallState['status']>;
+  siblings: { index: number; count: number };
+  onPrev: () => void;
+  onNext: () => void;
+  onRegenerate?: () => void;
+  onEdit?: (content: string) => void;
+}) {
+  const { m } = props;
   const [showReasoning, setShowReasoning] = useState(false);
-  if (m.role === 'tool') return null;
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(m.content);
+  const switcher =
+    props.siblings.count > 1 ? (
+      <span style={{ fontSize: 12, color: '#6b7280', display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+        <button onClick={props.onPrev} disabled={props.siblings.index <= 0} style={linkBtn}>‹</button>
+        {props.siblings.index + 1}/{props.siblings.count}
+        <button onClick={props.onNext} disabled={props.siblings.index >= props.siblings.count - 1} style={linkBtn}>›</button>
+      </span>
+    ) : null;
+
   if (m.role === 'user') {
     return (
-      <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'flex-end' }}>
-        <div style={{ background: '#3730a3', color: '#fff', borderRadius: '12px 12px 2px 12px', padding: '8px 14px', maxWidth: '80%', fontSize: 14, whiteSpace: 'pre-wrap' }}>{m.content}</div>
+      <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
+        {editing ? (
+          <div style={{ width: '80%' }}>
+            <Textarea value={draft} onChange={(e) => setDraft(e.target.value)} />
+            <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end', marginTop: 6 }}>
+              <Button variant="ghost" onClick={() => setEditing(false)}>{t('common.cancel')}</Button>
+              <Button onClick={() => { setEditing(false); if (draft.trim()) props.onEdit?.(draft.trim()); }}>{t('common.save')}</Button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ background: '#3730a3', color: '#fff', borderRadius: '12px 12px 2px 12px', padding: '8px 14px', maxWidth: '80%', fontSize: 14, whiteSpace: 'pre-wrap' }}>{m.content}</div>
+        )}
+        <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+          {switcher}
+          {props.onEdit && !editing && <button style={linkBtn} onClick={() => { setDraft(m.content); setEditing(true); }}>{t('chat.edit')}</button>}
+        </div>
       </div>
     );
   }
   return (
     <div style={{ marginBottom: 14 }}>
       {m.reasoning ? (
-        <button onClick={() => setShowReasoning(!showReasoning)} style={{ background: 'transparent', border: 'none', color: '#6b7280', fontSize: 12, cursor: 'pointer', padding: 0 }}>
-          {t('chat.reasoning')} ▾
+        <button onClick={() => setShowReasoning(!showReasoning)} style={{ ...linkBtn, fontSize: 12 }}>
+          {t('chat.reasoning')} {showReasoning ? '▴' : '▾'}
         </button>
       ) : null}
       {showReasoning && m.reasoning && (
-        <div style={{ background: '#0c1422', borderLeft: '2px solid #475569', padding: '8px 12px', color: '#94a3b8', fontSize: 13, margin: '6px 0' }}>{m.reasoning}</div>
+        <div style={{ background: '#0c1422', borderLeft: '2px solid #475569', padding: '8px 12px', color: '#94a3b8', fontSize: 13, margin: '6px 0', whiteSpace: 'pre-wrap' }}>{m.reasoning}</div>
       )}
-      {m.toolCalls?.map((tc: any) => {
-        const state: ToolCallState = tc.status ? tc : { id: tc.id, name: tc.name, arguments: tc.arguments, status: 'done' };
-        return <ToolCard key={tc.id} call={state} />;
+      {m.toolCalls?.map((tc) => {
+        const result = props.toolResults.get(tc.id);
+        const status = props.toolState[tc.id] ?? (result ? 'done' : 'pending');
+        return <ToolCard key={tc.id} call={{ id: tc.id, name: tc.name, arguments: tc.arguments, status, result: result?.content }} />;
       })}
-      <div className="markdown-body" style={{ color: '#e5e7eb' }}>
-        <MdInner>{m.content}</MdInner>
+      {m.content && (
+        <div className="markdown-body" style={{ color: '#e5e7eb' }}>
+          <MdInner>{m.content}</MdInner>
+        </div>
+      )}
+      <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+        {switcher}
+        {props.onRegenerate && <button style={linkBtn} onClick={props.onRegenerate}>{t('chat.regenerate')}</button>}
+        {m.content && <button style={linkBtn} onClick={() => navigator.clipboard?.writeText(m.content)}>Copy</button>}
       </div>
     </div>
   );
 }
+
+const linkBtn: React.CSSProperties = { background: 'transparent', border: 'none', color: '#6b7280', cursor: 'pointer', padding: 0, fontSize: 12 };
