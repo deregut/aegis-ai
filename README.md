@@ -48,11 +48,10 @@ automatically; open the panel's address and port in the browser.
 
 Some platforms only accept static files. Build the web app (`npm ci && npm run build -w web`), upload the contents of
 `web/dist`, and run the server somewhere else (Docker, a panel,
-Workers…). Then:
+Workers…). Full guide: [docs/deploy-static.md](docs/deploy-static.md). In short:
 
 1. In the uploaded `config.js`, set `apiBase` to the server's address,
    e.g. `'https://api.example.com'` (no rebuild needed).
-Full guide: [docs/deploy-static.md](docs/deploy-static.md).
 2. On the server set `CORS_ORIGIN` to the web app's origin,
    e.g. `https://app.example.com`.
 3. Best: put both on the same site (`app.example.com` + `api.example.com`).
