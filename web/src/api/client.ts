@@ -59,8 +59,20 @@ export async function apiText(path: string): Promise<string> {
 }
 
 /** Open a download in a new tab (the session cookie is sent with the navigation). */
+/**
+ * Start a download from the API. A plain link click keeps this page open (the
+ * server answers with Content-Disposition: attachment) and carries the session
+ * cookie whether the API is on this origin or another one; popup blockers and
+ * noopener windows are avoided.
+ */
 export function apiDownload(path: string) {
-  window.open(apiUrl(path), '_blank', 'noopener');
+  const a = document.createElement('a');
+  a.href = apiUrl(path);
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 /** Read a Server-Sent Events response, calling onEvent for each JSON `data:` payload. */

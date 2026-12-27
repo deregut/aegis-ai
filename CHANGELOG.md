@@ -2,6 +2,12 @@
 
 ## 1.2.0 — usability pass
 
+- Split deployments verified end to end over HTTPS (same-site subdomains and cross-site with COOKIE_CROSS_SITE): login, streaming, uploads, previews, downloads, logout (scripts/e2e).
+- Session cookie is Secure when the request is HTTPS (x-forwarded-proto aware) instead of whenever NODE_ENV=production, so plain-HTTP deployments can log in; logout clears cross-site cookies correctly.
+- Downloads (zip, chat export) no longer open a popup; they download in place and work with the API on another origin.
+- PDF preview: no sandbox CSP on PDFs (it blocked the browser's PDF viewer).
+- After a redeploy the page reloads once when the new service worker takes over, instead of running the old build until the tab is closed; it checks for updates every minute.
+
 - Streaming now shows progress even behind proxies/CDNs that buffer the whole response: until the first event arrives, the UI polls `GET /api/chat/:id/live` for the answer written so far.
 
 - Documents: text extraction for PDF, Word, PowerPoint and Excel (file_read, chat attachments, knowledge-base ingest, file preview).

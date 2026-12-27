@@ -608,7 +608,9 @@ apiRoutes.get('/files/:id/content', async (c) => {
       'Content-Type': type,
       'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(f.name)}`,
       'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+      // A sandboxing CSP stops the browser's built-in PDF viewer, so PDFs go without it
+      // (they cannot run script on this origin); everything else is locked down.
+      ...(f.mime === 'application/pdf' ? {} : { 'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox" }),
       'Cache-Control': 'private, max-age=60',
       ...(res.headers.get('content-length') ? { 'Content-Length': res.headers.get('content-length')! } : {}),
     },
