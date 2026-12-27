@@ -200,6 +200,36 @@ export default function ChatPage() {
     let current: string | null = null;
     let finalLeaf: string | null = null;
     const patch = (id: string, f: (m: Msg) => Msg) => setAll((p) => p.map((m) => (m.id === id ? f(m) : m)));
+    // Fallback for hosts whose proxy buffers the stream: until the first event
+    // arrives, poll the server for the answer written so far and show it.
+    let gotEvent = false;
+    const liveId = `live-${Date.now()}`;
+    let liveParent: string | null | undefined;
+    let liveSeq = -1;
+    const poller = setInterval(async () => {
+      if (gotEvent) return;
+      const l = await api<{ running: boolean; seq?: number; text?: string; reasoning?: string; tools?: { name: string; state: string }[] }>(`/chat/${convId}/live`).catch(() => null);
+      if (!l?.running || gotEvent || l.seq === liveSeq) return;
+      liveSeq = l.seq ?? 0;
+      const tools = (l.tools ?? []).map((t) => `\n\n_${t.state === 'running' ? 'Running' : t.state === 'done' ? 'Ran' : 'Failed'} ${t.name}_`).join('');
+      const content = (l.text ?? '') + tools;
+      setLeaf((prev) => {
+        if (liveParent === undefined) liveParent = prev;
+        return liveId;
+      });
+      setAll((p) =>
+        p.some((m) => m.id === liveId)
+          ? p.map((m) => (m.id === liveId ? { ...m, content, reasoning: l.reasoning ?? '' } : m))
+          : [...p, { id: liveId, parentId: liveParent ?? null, role: 'assistant', content, reasoning: l.reasoning ?? '', toolCalls: [], orderNum: Number.MAX_SAFE_INTEGER - 2 }],
+      );
+    }, 700);
+    const dropLive = () => {
+      if (gotEvent) return;
+      gotEvent = true;
+      clearInterval(poller);
+      setAll((p) => p.filter((m) => m.id !== liveId));
+      if (liveParent !== undefined) setLeaf(liveParent);
+    };
     try {
       const res = await fetch(apiUrl(path), {
         method: 'POST',
@@ -213,6 +243,7 @@ export default function ChatPage() {
         throw new Error(b.error ?? `HTTP ${res.status}`);
       }
       await readEvents(res, (ev) => {
+        dropLive();
         switch (ev.type) {
           case 'user_message':
             setAll((p) => [...p.filter((m) => !m.id.startsWith('tmp-')), { id: ev.id, parentId: ev.parentId ?? null, role: 'user', content: ev.content, attachments: ev.attachments ?? null, orderNum: Number.MAX_SAFE_INTEGER - 3 }]);
@@ -258,6 +289,7 @@ export default function ChatPage() {
     } catch (e: any) {
       if (e?.name !== 'AbortError') setError(String(e?.message ?? e));
     } finally {
+      clearInterval(poller);
       abortRef.current = null;
       if (!finalLeaf && !stoppedRef.current) {
         // The connection dropped (proxy timeout, network) but the server keeps

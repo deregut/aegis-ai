@@ -2,6 +2,8 @@
 
 ## 1.2.0 — usability pass
 
+- Streaming now shows progress even behind proxies/CDNs that buffer the whole response: until the first event arrives, the UI polls `GET /api/chat/:id/live` for the answer written so far.
+
 - Documents: text extraction for PDF, Word, PowerPoint and Excel (file_read, chat attachments, knowledge-base ingest, file preview).
 - Per-chat instructions, pinned chats, per-reply token count and cost, import chats (Aegis JSON, ChatGPT conversations.json) and JSON export.
 - Prompt library (Settings) with "/" in the chat box; light / dark / system theme; desktop notifications when an answer finishes or an approval is waiting in a background tab, plus a pending-approvals badge in the nav.

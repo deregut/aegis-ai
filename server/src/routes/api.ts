@@ -74,6 +74,48 @@ async function body<T extends z.ZodTypeAny>(c: Context, schemaDef: T): Promise<z
 
 /** Turns in progress, by conversation, so Stop can end one explicitly. */
 const runningTurns = new Map<string, AbortController>();
+/**
+ * Live progress of running turns. Lets the UI show the answer as it is written
+ * even when a proxy between the browser and the server buffers the stream.
+ */
+interface LiveTurn {
+  seq: number;
+  userMessageId?: string;
+  assistantId?: string;
+  text: string;
+  reasoning: string;
+  tools: { name: string; state: 'running' | 'done' | 'error' }[];
+}
+const liveTurns = new Map<string, LiveTurn>();
+function trackLive(conversationId: string, ev: any) {
+  const live = liveTurns.get(conversationId);
+  if (!live || !ev || typeof ev !== 'object') return;
+  live.seq++;
+  switch (ev.type) {
+    case 'user_message':
+      live.userMessageId = ev.id;
+      break;
+    case 'assistant_start':
+      // a new step of the answer: keep earlier text, separate steps
+      if (live.text && !live.text.endsWith('\n\n')) live.text += '\n\n';
+      live.assistantId = ev.id;
+      break;
+    case 'delta':
+      live.text += ev.text ?? '';
+      break;
+    case 'reasoning':
+      live.reasoning += ev.text ?? '';
+      break;
+    case 'tool_start':
+      live.tools.push({ name: ev.name, state: 'running' });
+      break;
+    case 'tool_result': {
+      const t = [...live.tools].reverse().find((x) => x.name === ev.name && x.state === 'running');
+      if (t) t.state = ev.ok ? 'done' : 'error';
+      break;
+    }
+  }
+}
 
 /**
  * Stream a turn as Server-Sent Events.
@@ -89,6 +131,7 @@ function sse(c: Context, gen: AsyncGenerator<unknown>, abort: AbortController, c
   c.header('X-Accel-Buffering', 'no');
   runningTurns.get(conversationId)?.abort();
   runningTurns.set(conversationId, abort);
+  liveTurns.set(conversationId, { seq: 0, text: '', reasoning: '', tools: [] });
   return streamSSE(c, async (stream) => {
     let open = true;
     stream.onAbort(() => {
@@ -106,12 +149,18 @@ function sse(c: Context, gen: AsyncGenerator<unknown>, abort: AbortController, c
     await write(`:${' '.repeat(2048)}\n\n`);
     const beat = setInterval(() => void write(':\n\n'), 10_000);
     try {
-      for await (const ev of gen) await send(ev);
+      for await (const ev of gen) {
+        trackLive(conversationId, ev);
+        await send(ev);
+      }
     } catch (e) {
       await send({ type: 'error', message: (e as Error).message });
     } finally {
       clearInterval(beat);
-      if (runningTurns.get(conversationId) === abort) runningTurns.delete(conversationId);
+      if (runningTurns.get(conversationId) === abort) {
+        runningTurns.delete(conversationId);
+        liveTurns.delete(conversationId);
+      }
     }
     await send({ type: 'stream_end' });
   });
@@ -306,6 +355,12 @@ apiRoutes.post('/chat/:id', async (c) => {
 
 /** Whether a turn is still running (the UI polls this after a dropped connection). */
 apiRoutes.get('/chat/:id/running', (c) => c.json({ running: runningTurns.has(idParam(c)) }));
+/** Progress of the running turn so far (fallback when the stream is buffered by a proxy). */
+apiRoutes.get('/chat/:id/live', (c) => {
+  c.header('Cache-Control', 'no-store');
+  const live = liveTurns.get(idParam(c));
+  return c.json(live ? { running: true, ...live } : { running: false });
+});
 
 /** Stop the turn running in a conversation (the Stop button). */
 apiRoutes.post('/chat/:id/stop', async (c) => {
