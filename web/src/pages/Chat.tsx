@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { api, apiDownload, apiUrl, readEvents, uploadFile } from '../api/client';
 import FilePreview from '../components/FilePreview';
-import { notify, askNotifyPermission } from '../lib/notify';
 import { t } from '../i18n';
 import { Button, Select, Textarea } from '../components/ui';
 import { useMobile, usePersistedFlag } from '../components/useMobile';
@@ -11,8 +10,7 @@ import MdInner from '../components/MdInner';
 import { ToolCard, type ToolCallState } from '../components/ToolCard';
 import { ApprovalItem, type Approval } from '../components/Approvals';
 
-interface Conv { id: string; title: string; projectId?: string | null; updatedAt?: string; pinned?: boolean; systemPrompt?: string | null }
-interface Prompt { title: string; text: string }
+interface Conv { id: string; title: string; projectId?: string | null; updatedAt?: string }
 interface Msg {
   id: string;
   parentId: string | null;
@@ -24,7 +22,6 @@ interface Msg {
   toolName?: string | null;
   orderNum: number;
   attachments?: Att[] | null;
-  usage?: { promptTokens: number; completionTokens: number; costUsd: number } | null;
 }
 interface Att { fileId: string; name: string; mime: string; size: number; path?: string }
 interface Pending { key: string; name: string; mime: string; size: number; fileId?: string; error?: string }
@@ -80,9 +77,6 @@ export default function ChatPage() {
   const [optsOpen, setOptsOpen] = useState(false);
   const [pending, setPending] = useState<Pending[]>([]);
   const [q, setQ] = useState('');
-  const [prompts, setPrompts] = useState<Prompt[]>([]);
-  const [chatPrompt, setChatPrompt] = useState('');
-  const importRef = useRef<HTMLInputElement>(null);
   const [hits, setHits] = useState<Conv[] | null>(null);
   const [preview, setPreview] = useState<Att | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -200,36 +194,6 @@ export default function ChatPage() {
     let current: string | null = null;
     let finalLeaf: string | null = null;
     const patch = (id: string, f: (m: Msg) => Msg) => setAll((p) => p.map((m) => (m.id === id ? f(m) : m)));
-    // Fallback for hosts whose proxy buffers the stream: until the first event
-    // arrives, poll the server for the answer written so far and show it.
-    let gotEvent = false;
-    const liveId = `live-${Date.now()}`;
-    let liveParent: string | null | undefined;
-    let liveSeq = -1;
-    const poller = setInterval(async () => {
-      if (gotEvent) return;
-      const l = await api<{ running: boolean; seq?: number; text?: string; reasoning?: string; tools?: { name: string; state: string }[] }>(`/chat/${convId}/live`).catch(() => null);
-      if (!l?.running || gotEvent || l.seq === liveSeq) return;
-      liveSeq = l.seq ?? 0;
-      const tools = (l.tools ?? []).map((t) => `\n\n_${t.state === 'running' ? 'Running' : t.state === 'done' ? 'Ran' : 'Failed'} ${t.name}_`).join('');
-      const content = (l.text ?? '') + tools;
-      setLeaf((prev) => {
-        if (liveParent === undefined) liveParent = prev;
-        return liveId;
-      });
-      setAll((p) =>
-        p.some((m) => m.id === liveId)
-          ? p.map((m) => (m.id === liveId ? { ...m, content, reasoning: l.reasoning ?? '' } : m))
-          : [...p, { id: liveId, parentId: liveParent ?? null, role: 'assistant', content, reasoning: l.reasoning ?? '', toolCalls: [], orderNum: Number.MAX_SAFE_INTEGER - 2 }],
-      );
-    }, 700);
-    const dropLive = () => {
-      if (gotEvent) return;
-      gotEvent = true;
-      clearInterval(poller);
-      setAll((p) => p.filter((m) => m.id !== liveId));
-      if (liveParent !== undefined) setLeaf(liveParent);
-    };
     try {
       const res = await fetch(apiUrl(path), {
         method: 'POST',
@@ -243,7 +207,6 @@ export default function ChatPage() {
         throw new Error(b.error ?? `HTTP ${res.status}`);
       }
       await readEvents(res, (ev) => {
-        dropLive();
         switch (ev.type) {
           case 'user_message':
             setAll((p) => [...p.filter((m) => !m.id.startsWith('tmp-')), { id: ev.id, parentId: ev.parentId ?? null, role: 'user', content: ev.content, attachments: ev.attachments ?? null, orderNum: Number.MAX_SAFE_INTEGER - 3 }]);
@@ -277,19 +240,14 @@ export default function ChatPage() {
           case 'error':
             setError(ev.message);
             break;
-          case 'assistant_message':
-            if (ev.usage) patch(ev.id, (m) => ({ ...m, usage: ev.usage }));
-            break;
           case 'done':
             finalLeaf = ev.leafId;
-            notify('Aegis AI: answer ready', 'Your chat has a new answer.');
             break;
         }
       });
     } catch (e: any) {
       if (e?.name !== 'AbortError') setError(String(e?.message ?? e));
     } finally {
-      clearInterval(poller);
       abortRef.current = null;
       if (!finalLeaf && !stoppedRef.current) {
         // The connection dropped (proxy timeout, network) but the server keeps
@@ -353,10 +311,7 @@ export default function ChatPage() {
     const ready = pending.filter((p) => p.fileId);
     if ((!text && !ready.length) || streaming || pending.some((p) => !p.fileId && !p.error)) return;
     try {
-      askNotifyPermission();
-      const isNew = !routeId;
       const convId = await ensureConversation();
-      if (isNew && chatPrompt.trim()) await api(`/conversations/${convId}`, { method: 'PATCH', body: JSON.stringify({ systemPrompt: chatPrompt }) });
       setInput('');
       setPending([]);
       const atts: Att[] = ready.map((p) => ({ fileId: p.fileId!, name: p.name, mime: p.mime, size: p.size }));
@@ -402,34 +357,6 @@ export default function ChatPage() {
     return () => clearTimeout(tm);
   }, [q]);
   const shown = hits ?? convos;
-  useEffect(() => {
-    api<Record<string, unknown>>('/settings').then((st) => setPrompts(Array.isArray(st.prompts) ? (st.prompts as Prompt[]) : [])).catch(() => {});
-  }, []);
-  useEffect(() => {
-    setChatPrompt(convos.find((c) => c.id === routeId)?.systemPrompt ?? '');
-  }, [routeId, convos]);
-  const saveChatPrompt = async () => {
-    if (!routeId) return;
-    if ((convos.find((c) => c.id === routeId)?.systemPrompt ?? '') === chatPrompt) return;
-    await api(`/conversations/${routeId}`, { method: 'PATCH', body: JSON.stringify({ systemPrompt: chatPrompt }) });
-    refreshConvos();
-  };
-  const togglePin = async (c: Conv) => {
-    await api(`/conversations/${c.id}`, { method: 'PATCH', body: JSON.stringify({ pinned: !c.pinned }) });
-    refreshConvos();
-  };
-  const importChats = async (file: File) => {
-    try {
-      const data = JSON.parse(await file.text());
-      const r = await api<{ conversations: number; messages: number }>('/conversations/import', { method: 'POST', body: JSON.stringify({ data, projectId: newProjectId || null }) });
-      setNotice(`Imported ${r.conversations} chat${r.conversations === 1 ? '' : 's'} (${r.messages} messages).`);
-      refreshConvos();
-    } catch (e: any) {
-      setError(`Import failed: ${e.message ?? e}`);
-    }
-  };
-  const slash = input.startsWith('/') && !input.includes('\n') ? input.slice(1).toLowerCase() : null;
-  const slashHits = slash !== null ? prompts.filter((p) => p.title.toLowerCase().includes(slash)).slice(0, 8) : [];
   const moveTo = async (projectId: string) => {
     if (!routeId) return;
     await api(`/conversations/${routeId}`, { method: 'PATCH', body: JSON.stringify({ projectId: projectId || null }) });
@@ -474,10 +401,6 @@ export default function ChatPage() {
             <Button onClick={() => pick('/chat')} style={{ flex: 1 }}>+ {t('chat.newConversation')}</Button>
             <button onClick={() => setListOpen(false)} style={iconBtn} title="Hide chats" aria-label="Hide chats">{mobile ? '✕' : '«'}</button>
           </div>
-          <input ref={importRef} type="file" accept=".json,application/json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) importChats(f); e.target.value = ''; }} />
-          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: -4, marginBottom: 6 }}>
-            <button onClick={() => importRef.current?.click()} style={{ ...linkBtn, fontSize: 12 }} title="Import chats from an Aegis JSON export or ChatGPT's conversations.json">Import chats</button>
-          </div>
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search chats…" style={{ width: '100%', boxSizing: 'border-box', background: '#111827', border: '1px solid #1f2937', borderRadius: 8, color: '#e5e7eb', padding: '7px 10px', fontSize: 13, marginBottom: 8, outline: 'none' }} />
           {!shown.length && <div style={{ fontSize: 13, color: '#6b7280', padding: '4px 10px' }}>{q ? 'No chats match.' : 'Your chats will appear here.'}</div>}
           {shown.map((c) => (
@@ -488,13 +411,12 @@ export default function ChatPage() {
               style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '8px 10px', borderRadius: 8, cursor: 'pointer', background: c.id === routeId ? '#1f2937' : 'transparent', marginBottom: 2, fontSize: 13, color: '#d1d5db' }}
             >
               <span style={{ flex: 1, minWidth: 0 }}>
-                <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.pinned ? '📌 ' : ''}{c.title}</span>
+                <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
                 <span style={{ display: 'block', fontSize: 11, color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {c.projectId ? `${projects.find((p) => p.id === c.projectId)?.name ?? 'project'} · ` : ''}
                   {c.updatedAt ? when(c.updatedAt) : ''}
                 </span>
               </span>
-              <button className="conv-act" title={c.pinned ? 'Unpin' : 'Pin to top'} onClick={(e) => { e.stopPropagation(); togglePin(c); }} style={smallBtn}>{c.pinned ? '⊗' : '📌'}</button>
               <button className="conv-act" title="Rename" onClick={(e) => { e.stopPropagation(); rename(c); }} style={smallBtn}>✎</button>
               <button className="conv-act" title="Delete" onClick={(e) => { e.stopPropagation(); removeConv(c.id); }} style={smallBtn}>✕</button>
             </div>
@@ -517,10 +439,7 @@ export default function ChatPage() {
           </div>
           <button onClick={() => setOptsOpen(!optsOpen)} style={iconBtn} title="Model, agent and permissions">{optsOpen ? 'Done' : 'Options'}</button>
           {routeId && !mobile && (
-            <>
-              <button onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)} style={iconBtn} title={t('chat.exportMarkdown')}>Export .md</button>
-              <button onClick={() => apiDownload(`/conversations/${routeId}/export?format=json${leaf ? `&leaf=${leaf}` : ''}`)} style={iconBtn} title="Export as JSON (can be imported again)">.json</button>
-            </>
+            <button onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)} style={iconBtn} title={t('chat.exportMarkdown')}>Export</button>
           )}
         </div>
         {optsOpen && (
@@ -553,14 +472,6 @@ export default function ChatPage() {
                 {projects.map((p) => <option key={p.id} value={p.id}>Chat in: {p.name}</option>)}
               </Select>
             )}
-            <textarea
-              value={chatPrompt}
-              onChange={(e) => setChatPrompt(e.target.value)}
-              onBlur={saveChatPrompt}
-              placeholder="Instructions for this chat only (added to the project and agent instructions)…"
-              rows={2}
-              style={{ flexBasis: '100%', background: '#111827', border: '1px solid #1f2937', borderRadius: 8, color: '#e5e7eb', padding: '8px 10px', fontSize: 13, fontFamily: 'inherit', resize: 'vertical' }}
-            />
             {routeId && mobile && <Button variant="ghost" onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)}>{t('chat.exportMarkdown')}</Button>}
           </div>
         )}
@@ -621,18 +532,6 @@ export default function ChatPage() {
           onDragLeave={() => setDragOver(false)}
           onDrop={(e) => { e.preventDefault(); setDragOver(false); if (e.dataTransfer.files.length) attach(e.dataTransfer.files); }}
         >
-          {slash !== null && (
-            <div style={{ background: '#111827', border: '1px solid #334155', borderRadius: 10, marginBottom: 6, padding: 4, maxHeight: 260, overflowY: 'auto' }}>
-              {!prompts.length && <div style={{ fontSize: 13, color: '#6b7280', padding: 8 }}>No saved prompts yet. Add them in Settings → Prompt library.</div>}
-              {prompts.length > 0 && !slashHits.length && <div style={{ fontSize: 13, color: '#6b7280', padding: 8 }}>No prompt matches “{slash}”.</div>}
-              {slashHits.map((p) => (
-                <div key={p.title} onMouseDown={(e) => { e.preventDefault(); setInput(p.text); inputRef.current?.focus(); }} style={{ padding: '6px 10px', borderRadius: 6, cursor: 'pointer', fontSize: 13 }} className="conv-item">
-                  <div style={{ color: '#e5e7eb' }}>/{p.title}</div>
-                  <div style={{ color: '#6b7280', fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.text}</div>
-                </div>
-              ))}
-            </div>
-          )}
           {pending.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
               {pending.map((p) => (
@@ -660,7 +559,6 @@ export default function ChatPage() {
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !mobile) {
                   e.preventDefault();
-                  if (slashHits.length) { setInput(slashHits[0].text); return; }
                   send();
                 }
               }}
@@ -672,7 +570,7 @@ export default function ChatPage() {
               <Button onClick={send} disabled={(!input.trim() && !pending.some((p) => p.fileId)) || pending.some((p) => !p.fileId && !p.error)}>{t('chat.send')}</Button>
             )}
           </div>
-          {!mobile && <div style={{ fontSize: 11, color: '#475569', textAlign: 'center', padding: '6px 0 2px' }}>Enter to send · Shift+Enter for a new line · / for saved prompts · paste or drop files to attach</div>}
+          {!mobile && <div style={{ fontSize: 11, color: '#475569', textAlign: 'center', padding: '6px 0 2px' }}>Enter to send · Shift+Enter for a new line · paste or drop images and files to attach</div>}
         </div>
         {preview && <FilePreview file={{ id: preview.fileId, name: preview.name, mime: preview.mime, size: preview.size }} onClose={() => setPreview(null)} onDownload={async () => { const { url } = await api<{ url: string }>(`/files/${preview.fileId}/download`); window.open(url, '_blank', 'noopener'); }} />}
       </div>
@@ -781,11 +679,6 @@ function MessageRow(props: {
         {switcher}
         {props.onRegenerate && <button style={linkBtn} onClick={props.onRegenerate}>{t('chat.regenerate')}</button>}
         {m.content && <button style={linkBtn} onClick={() => navigator.clipboard?.writeText(m.content)}>Copy</button>}
-        {m.usage && (
-          <span style={{ fontSize: 12, color: '#475569' }} title={`${m.usage.promptTokens} input + ${m.usage.completionTokens} output tokens`}>
-            {(m.usage.promptTokens + m.usage.completionTokens).toLocaleString()} tokens{m.usage.costUsd ? ` · $${m.usage.costUsd < 0.01 ? m.usage.costUsd.toFixed(4) : m.usage.costUsd.toFixed(2)}` : ''}
-          </span>
-        )}
       </div>
       </div>
     </div>

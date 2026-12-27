@@ -2,18 +2,6 @@
 
 ## 1.2.0 — usability pass
 
-- Split deployments verified end to end over HTTPS (same-site subdomains and cross-site with COOKIE_CROSS_SITE): login, streaming, uploads, previews, downloads, logout (scripts/e2e).
-- Session cookie is Secure when the request is HTTPS (x-forwarded-proto aware) instead of whenever NODE_ENV=production, so plain-HTTP deployments can log in; logout clears cross-site cookies correctly.
-- Downloads (zip, chat export) no longer open a popup; they download in place and work with the API on another origin.
-- PDF preview: no sandbox CSP on PDFs (it blocked the browser's PDF viewer).
-- After a redeploy the page reloads once when the new service worker takes over, instead of running the old build until the tab is closed; it checks for updates every minute.
-
-- Streaming now shows progress even behind proxies/CDNs that buffer the whole response: until the first event arrives, the UI polls `GET /api/chat/:id/live` for the answer written so far.
-
-- Documents: text extraction for PDF, Word, PowerPoint and Excel (file_read, chat attachments, knowledge-base ingest, file preview).
-- Per-chat instructions, pinned chats, per-reply token count and cost, import chats (Aegis JSON, ChatGPT conversations.json) and JSON export.
-- Prompt library (Settings) with "/" in the chat box; light / dark / system theme; desktop notifications when an answer finishes or an approval is waiting in a background tab, plus a pending-approvals badge in the nav.
-
 - Chat attachments: attach, paste or drop images and files; images go to the model as image input (all three API formats), text files are inlined, other files are referenced for file_read. Attachments live in the chat's own file space.
 - Chat search across titles and message text; move a chat to another project; code blocks show their language and a Copy button.
 

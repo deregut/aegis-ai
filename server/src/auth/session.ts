@@ -51,21 +51,12 @@ export async function createSession(ownerId: string, ttlSeconds = SESSION_TTL_SE
 
 export const SESSION_COOKIE = 'aegis_session';
 
-/** Whether the browser reached us over HTTPS (directly or through a TLS-terminating proxy). */
-export function requestIsHttps(url: string, forwardedProto?: string | null): boolean {
-  const fp = forwardedProto?.split(',')[0]?.trim().toLowerCase();
-  if (fp) return fp === 'https';
-  return url.startsWith('https:');
-}
-
-export function cookieOptions(req?: { url: string; header: (name: string) => string | undefined }) {
+export function cookieOptions() {
   return {
     httpOnly: true,
-    // Secure whenever the page is served over HTTPS. A plain-HTTP deployment
-    // (e.g. http://ip:port) would otherwise never keep the login cookie.
     // COOKIE_CROSS_SITE: the web app is hosted on a different site than the API
     // (static-only hosting). Browsers then require SameSite=None + Secure.
-    secure: env.COOKIE_CROSS_SITE || (req ? requestIsHttps(req.url, req.header('x-forwarded-proto')) : env.NODE_ENV === 'production'),
+    secure: env.COOKIE_CROSS_SITE || env.NODE_ENV === 'production',
     sameSite: (env.COOKIE_CROSS_SITE ? 'None' : 'Strict') as 'None' | 'Strict',
     path: '/',
     maxAge: SESSION_TTL_SECONDS,

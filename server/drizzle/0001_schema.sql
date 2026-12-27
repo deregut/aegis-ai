@@ -342,9 +342,6 @@ ALTER TABLE conversations ADD COLUMN IF NOT EXISTS compressed_before integer NOT
 ALTER TABLE owners ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 1;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_name text;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachments jsonb;
-ALTER TABLE messages ADD COLUMN IF NOT EXISTS usage jsonb;
-ALTER TABLE conversations ADD COLUMN IF NOT EXISTS system_prompt text;
-ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned boolean NOT NULL DEFAULT false;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS temperature real;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS top_p real;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS max_tokens integer;

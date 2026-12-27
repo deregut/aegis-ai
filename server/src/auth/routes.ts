@@ -34,12 +34,12 @@ publicAuthRoutes.post('/login', async (c) => {
     await db.update(owners).set({ passwordHash: hash, salt }).where(eq(owners.id, owner.id));
     invalidateOwnerCache();
   }
-  setCookie(c, SESSION_COOKIE, await createSession(owner.id, undefined, owner.sessionVersion), cookieOptions(c.req));
+  setCookie(c, SESSION_COOKIE, await createSession(owner.id, undefined, owner.sessionVersion), cookieOptions());
   return c.json({ ok: true });
 });
 
 publicAuthRoutes.post('/logout', async (c) => {
-  deleteCookie(c, SESSION_COOKIE, { ...cookieOptions(c.req), maxAge: undefined });
+  deleteCookie(c, SESSION_COOKIE, { path: '/' });
   return c.json({ ok: true });
 });
 
@@ -69,7 +69,7 @@ privateAuthRoutes.post('/password', async (c) => {
     .where(eq(owners.id, owner.id))
     .returning();
   invalidateOwnerCache();
-  setCookie(c, SESSION_COOKIE, await createSession(owner.id, undefined, row.sessionVersion), cookieOptions(c.req));
+  setCookie(c, SESSION_COOKIE, await createSession(owner.id, undefined, row.sessionVersion), cookieOptions());
   return c.json({ ok: true });
 });
 
@@ -78,6 +78,6 @@ privateAuthRoutes.post('/logout-all', async (c) => {
   const ownerId = c.get('ownerId' as never) as string;
   await db.update(owners).set({ sessionVersion: sql`${owners.sessionVersion} + 1` }).where(eq(owners.id, ownerId));
   invalidateOwnerCache();
-  deleteCookie(c, SESSION_COOKIE, { ...cookieOptions(c.req), maxAge: undefined });
+  deleteCookie(c, SESSION_COOKIE, { path: '/' });
   return c.json({ ok: true });
 });
