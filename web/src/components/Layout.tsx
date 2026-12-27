@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { t } from '../i18n';
 import { useMobile, usePersistedFlag } from './useMobile';
+import { api } from '../api/client';
+import { notify } from '../lib/notify';
 
 const NAV: { group: string; items: [string, string][] }[] = [
   { group: 'Workspace', items: [['chat', 'nav.chat'], ['projects', 'nav.projects'], ['agents', 'nav.agents'], ['files', 'nav.files'], ['kb', 'nav.kb'], ['memory', 'nav.memory']] },
@@ -30,6 +32,23 @@ export default function Layout() {
 
   // On phones the menu closes after choosing a page.
   useEffect(() => { setMobileOpen(false); }, [loc.pathname]);
+  // pending approvals: badge in the nav + a desktop notification when a new one arrives in the background
+  const [pendingApprovals, setPendingApprovals] = useState(0);
+  useEffect(() => {
+    let last = -1;
+    const poll = () =>
+      api<{ items: unknown[]; total?: number }>('/approvals')
+        .then((r) => {
+          const n = r.total ?? r.items.length;
+          if (last >= 0 && n > last) notify('Aegis AI: approval needed', 'An agent is waiting for your approval.');
+          last = n;
+          setPendingApprovals(n);
+        })
+        .catch(() => {});
+    poll();
+    const iv = setInterval(poll, 15_000);
+    return () => clearInterval(iv);
+  }, []);
 
   const current = NAV.flatMap((g) => g.items).find(([p]) => loc.pathname.startsWith(`/${p}`));
 
@@ -70,6 +89,9 @@ export default function Layout() {
               })}
             >
               {t(key)}
+              {key === 'nav.console' && pendingApprovals > 0 && (
+                <span title="Waiting for your approval" style={{ marginLeft: 6, background: '#b45309', color: '#fff', borderRadius: 999, fontSize: 11, padding: '0 6px' }}>{pendingApprovals}</span>
+              )}
             </NavLink>
           ))}
         </div>

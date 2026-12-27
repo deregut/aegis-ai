@@ -3,6 +3,8 @@ import { api } from '../api/client';
 import { t } from '../i18n';
 import { Button, Card, Input, PageHeader, Select } from '../components/ui';
 import RunLimits from '../components/RunLimits';
+import PromptLibrary from '../components/PromptLibrary';
+import { getTheme, setTheme, type Theme } from '../lib/theme';
 import { ChatProviders, SingleService, allChatModels, type ChatProviderRow } from './ProviderSettings';
 
 interface Secret { id: string; name: string; allowedDomains: string[] }
@@ -143,6 +145,20 @@ export default function SettingsPage() {
           </label>
           {msg && <div style={{ fontSize: 13, color: msg === 'Saved.' ? '#4ade80' : '#f87171' }}>{msg}</div>}
         </div>
+      </Card>
+
+      <PromptLibrary />
+
+      <Card title="Appearance">
+        <label style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 14, color: '#cbd5e1' }}>
+          Theme
+          <select defaultValue={getTheme()} onChange={(e) => setTheme(e.target.value as Theme)} style={{ background: '#111827', color: '#e5e7eb', border: '1px solid #1f2937', borderRadius: 8, padding: '6px 10px' }}>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+            <option value="system">Match system</option>
+          </select>
+          <span style={{ fontSize: 12, color: '#6b7280' }}>Saved in this browser.</span>
+        </label>
       </Card>
 
       <Card title="Account">

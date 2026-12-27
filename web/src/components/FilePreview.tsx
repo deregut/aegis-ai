@@ -7,13 +7,14 @@ export interface PreviewFile { id: string; name: string; mime?: string | null; s
 
 const TEXT_EXT = /\.(txt|md|markdown|csv|tsv|json|jsonl|ya?ml|toml|ini|log|xml|html?|css|scss|js|jsx|ts|tsx|mjs|cjs|py|rb|go|rs|java|kt|c|h|cpp|hpp|cs|php|sh|bash|zsh|sql|r|swift|lua|pl|vue|svelte|dockerfile|gitignore)$/i;
 
-export function previewKind(f: PreviewFile): 'image' | 'pdf' | 'audio' | 'video' | 'markdown' | 'csv' | 'text' | null {
+export function previewKind(f: PreviewFile): 'image' | 'pdf' | 'audio' | 'video' | 'markdown' | 'csv' | 'text' | 'office' | null {
   const m = (f.mime ?? '').toLowerCase();
   const n = f.name.toLowerCase();
   if (m.startsWith('image/') && !m.includes('svg')) return 'image';
   if (m === 'application/pdf' || n.endsWith('.pdf')) return 'pdf';
   if (m.startsWith('audio/')) return 'audio';
   if (m.startsWith('video/')) return 'video';
+  if (m.includes('officedocument') || /\.(docx|pptx|xlsx)$/.test(n)) return 'office';
   if (/\.(md|markdown)$/.test(n)) return 'markdown';
   if (/\.(csv|tsv)$/.test(n)) return 'csv';
   if (m.startsWith('text/') || m.includes('json') || m.includes('xml') || m.includes('javascript') || TEXT_EXT.test(n)) return 'text';
@@ -58,14 +59,14 @@ export default function FilePreview({ file, onClose, onDownload }: { file: Previ
   const src = apiUrl(`/files/${file.id}/content`);
   const [text, setText] = useState<string | null>(null);
   const [err, setErr] = useState('');
-  const isText = kind === 'text' || kind === 'markdown' || kind === 'csv';
-  const tooBig = isText && file.size > 3_000_000;
+  const isText = kind === 'text' || kind === 'markdown' || kind === 'csv' || kind === 'office';
+  const tooBig = isText && kind !== 'office' && file.size > 3_000_000;
 
   useEffect(() => {
     setText(null);
     setErr('');
     if (!isText || tooBig) return;
-    fetch(src, { credentials: 'include' })
+    fetch(kind === 'office' ? apiUrl(`/files/${file.id}/text`) : src, { credentials: 'include' })
       .then(async (r) => (r.ok ? setText(await r.text()) : setErr(`Could not load the file (HTTP ${r.status}).`)))
       .catch((e) => setErr(String(e)));
   }, [file.id]);

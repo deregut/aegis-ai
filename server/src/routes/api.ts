@@ -135,7 +135,7 @@ apiRoutes.get('/conversations', async (c) => {
       sql`(${schema.conversations.title} ILIKE ${like} OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = ${schema.conversations.id} AND m.role IN ('user','assistant') AND m.content ILIKE ${like}))`,
     );
   }
-  const rows = await db.select().from(schema.conversations).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.conversations.updatedAt)).limit(limit);
+  const rows = await db.select().from(schema.conversations).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.conversations.pinned), desc(schema.conversations.updatedAt)).limit(limit);
   return c.json(rows);
 });
 
@@ -146,10 +146,20 @@ apiRoutes.post('/conversations', async (c) => {
 });
 
 apiRoutes.patch('/conversations/:id', async (c) => {
-  const b = await body(c, z.object({ title: z.string().min(1).max(200).optional(), projectId: zUuidOrNull }));
+  const b = await body(
+    c,
+    z.object({ title: z.string().min(1).max(200).optional(), projectId: zUuidOrNull, systemPrompt: z.string().max(50_000).nullable().optional(), pinned: z.boolean().optional() }),
+  );
+  const touch = b.title !== undefined || b.projectId !== undefined;
   const [row] = await db
     .update(schema.conversations)
-    .set({ ...(b.title ? { title: b.title } : {}), ...(b.projectId !== undefined ? { projectId: b.projectId } : {}), updatedAt: new Date() })
+    .set({
+      ...(b.title ? { title: b.title } : {}),
+      ...(b.projectId !== undefined ? { projectId: b.projectId } : {}),
+      ...(b.systemPrompt !== undefined ? { systemPrompt: b.systemPrompt?.trim() || null } : {}),
+      ...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
+      ...(touch ? { updatedAt: new Date() } : {}),
+    })
     .where(eq(schema.conversations.id, idParam(c)))
     .returning();
   if (!row) throw new HttpError(404, 'not found');
@@ -179,6 +189,67 @@ apiRoutes.get('/conversations/:id/messages', async (c) => {
 });
 
 /** Markdown export of one branch (defaults to the newest message's branch). */
+/**
+ * Import chats: Aegis JSON exports (one or a list) and ChatGPT's conversations.json.
+ * Only the visible user/assistant text of the current branch is imported.
+ */
+type ImportedChat = { title: string; systemPrompt?: string | null; messages: { role: 'user' | 'assistant'; content: string }[] };
+function parseImport(data: unknown): ImportedChat[] {
+  const list = Array.isArray(data) ? data : [data];
+  const out: ImportedChat[] = [];
+  for (const item of list.slice(0, 1000) as any[]) {
+    if (!item || typeof item !== 'object') continue;
+    if (Array.isArray(item.messages)) {
+      const msgs = item.messages
+        .filter((m: any) => (m?.role === 'user' || m?.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+        .map((m: any) => ({ role: m.role, content: String(m.content).slice(0, 200_000) }));
+      if (msgs.length) out.push({ title: String(item.title ?? 'Imported chat').slice(0, 200), systemPrompt: item.systemPrompt ?? null, messages: msgs });
+    } else if (item.mapping && typeof item.mapping === 'object') {
+      // ChatGPT export: walk from current_node up to the root
+      const chain: any[] = [];
+      const seen = new Set<string>();
+      let id: string | undefined = item.current_node;
+      while (id && item.mapping[id] && !seen.has(id)) {
+        seen.add(id);
+        chain.push(item.mapping[id]);
+        id = item.mapping[id].parent ?? undefined;
+      }
+      const msgs = chain
+        .reverse()
+        .map((n) => n.message)
+        .filter((m) => m && (m.author?.role === 'user' || m.author?.role === 'assistant'))
+        .map((m) => ({ role: m.author.role, content: (m.content?.parts ?? []).filter((p: unknown) => typeof p === 'string').join('\n').slice(0, 200_000) }))
+        .filter((m) => m.content.trim());
+      if (msgs.length) out.push({ title: String(item.title ?? 'Imported chat').slice(0, 200), messages: msgs });
+    }
+  }
+  return out;
+}
+
+apiRoutes.post('/conversations/import', async (c) => {
+  const b = await body(c, z.object({ data: z.unknown(), projectId: zUuidOrNull }));
+  const chats = parseImport(b.data);
+  if (!chats.length) throw new HttpError(422, 'no chats found (supported: Aegis JSON export, ChatGPT conversations.json)');
+  let messagesIn = 0;
+  for (const chat of chats) {
+    const [conv] = await db
+      .insert(schema.conversations)
+      .values({ title: chat.title || 'Imported chat', projectId: b.projectId ?? null, systemPrompt: chat.systemPrompt ?? null })
+      .returning({ id: schema.conversations.id });
+    let parentId: string | null = null;
+    let order = 0;
+    for (const m of chat.messages.slice(0, 5000)) {
+      const [row]: { id: string }[] = await db
+        .insert(schema.messages)
+        .values({ conversationId: conv.id, parentId, role: m.role, content: m.content, orderNum: ++order })
+        .returning({ id: schema.messages.id });
+      parentId = row.id;
+      messagesIn++;
+    }
+  }
+  return c.json({ conversations: chats.length, messages: messagesIn }, 201);
+});
+
 apiRoutes.get('/conversations/:id/export', async (c) => {
   const id = idParam(c);
   const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, id));
@@ -186,6 +257,13 @@ apiRoutes.get('/conversations/:id/export', async (c) => {
   const all = (await db.select().from(schema.messages).where(eq(schema.messages.conversationId, id))) as unknown as ChainRow[];
   const leaf = c.req.query('leaf') ?? [...all].sort((a, b) => b.orderNum - a.orderNum)[0]?.id;
   const chain = walkChain(all, leaf);
+  if (c.req.query('format') === 'json') {
+    const out = { aegis: 1, title: conv.title, systemPrompt: conv.systemPrompt, createdAt: conv.createdAt, messages: chain.filter((m) => m.role === 'user' || m.role === 'assistant').map((m) => ({ role: m.role, content: m.content })) };
+    return c.body(JSON.stringify(out, null, 2), 200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(conv.title.slice(0, 80) || 'conversation')}.json`,
+    });
+  }
   const md = [`# ${conv.title}`, '', ...chain.flatMap((m) => [`## ${m.role}${m.role === 'tool' && m.toolName ? ` (${m.toolName})` : ''}`, '', m.content || (m.toolCalls ? '```json\n' + JSON.stringify(m.toolCalls, null, 2) + '\n```' : ''), ''])].join('\n');
   return c.body(md, 200, {
     'Content-Type': 'text/markdown; charset=utf-8',
@@ -447,6 +525,20 @@ apiRoutes.post('/files/:id/restore', async (c) => {
  * File bytes through the app itself (same origin, session cookie), shown inline
  * so the browser can preview images, PDFs, audio, video and text.
  */
+/** Plain text of a PDF/Word/PowerPoint/Excel file (for previews). */
+apiRoutes.get('/files/:id/text', async (c) => {
+  const [f] = await db.select().from(schema.files).where(and(eq(schema.files.id, idParam(c)), isNull(schema.files.deletedAt)));
+  if (!f) throw new HttpError(404, 'file not found');
+  const { getObject } = await import('../storage/storage.js');
+  const { extractText } = await import('../lib/extract.js');
+  const { body: bytes } = await getObject(f.key, 50_000_000);
+  const ex = await extractText(f.name, f.mime, bytes, 2_000_000).catch((e) => {
+    throw new HttpError(422, `could not read ${f.name}: ${(e as Error).message}`);
+  });
+  if (!ex) throw new HttpError(422, 'no text extraction for this file type');
+  return c.body(ex.text || '(no text found — possibly a scanned document)', 200, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+});
+
 apiRoutes.get('/files/:id/content', async (c) => {
   const [f] = await db.select().from(schema.files).where(and(eq(schema.files.id, idParam(c)), isNull(schema.files.deletedAt)));
   if (!f) throw new HttpError(404, 'file not found');
@@ -661,9 +753,14 @@ const ingest = async (c: Context) => {
     if (!f) throw new HttpError(404, 'file not found');
     if ((f.projectId ?? null) !== (kb.projectId ?? null)) throw new HttpError(403, "file is not in this knowledge base's file space");
     const { getObject } = await import('../storage/storage.js');
-    const { body: bytes } = await getObject(f.key, 20_000_000);
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-    if (/\u0000/.test(text.slice(0, 4000))) throw new HttpError(422, 'only text files can be added (txt, md, csv, json, html, code…)');
+    const { body: bytes } = await getObject(f.key, 50_000_000);
+    const { extractText } = await import('../lib/extract.js');
+    const ex = await extractText(f.name, f.mime, bytes, 20_000_000).catch((e) => {
+      throw new HttpError(422, `could not read ${f.name}: ${(e as Error).message}`);
+    });
+    const text = ex ? ex.text : new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    if (!ex && /\u0000/.test(text.slice(0, 4000))) throw new HttpError(422, 'this file type has no readable text (supported: text, code, PDF, Word, PowerPoint, Excel)');
+    if (!text.trim()) throw new HttpError(422, 'no text found in this file (a scanned PDF needs OCR first)');
     b.text = text;
     b.sourceName = b.sourceName || (f.path ? `${f.path}/${f.name}` : f.name);
   }

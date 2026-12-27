@@ -2,6 +2,10 @@
 
 ## 1.2.0 — usability pass
 
+- Documents: text extraction for PDF, Word, PowerPoint and Excel (file_read, chat attachments, knowledge-base ingest, file preview).
+- Per-chat instructions, pinned chats, per-reply token count and cost, import chats (Aegis JSON, ChatGPT conversations.json) and JSON export.
+- Prompt library (Settings) with "/" in the chat box; light / dark / system theme; desktop notifications when an answer finishes or an approval is waiting in a background tab, plus a pending-approvals badge in the nav.
+
 - Chat attachments: attach, paste or drop images and files; images go to the model as image input (all three API formats), text files are inlined, other files are referenced for file_read. Attachments live in the chat's own file space.
 - Chat search across titles and message text; move a chat to another project; code blocks show their language and a Copy button.
 

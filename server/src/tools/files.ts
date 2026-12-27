@@ -41,7 +41,7 @@ registerTool({
 
 registerTool({
   name: 'file_read',
-  description: 'Read a file from the project file space by path (e.g. "notes/plan.md"). Text files return their content; binary files return a short-lived download URL.',
+  description: 'Read a file from the project file space by path (e.g. "notes/plan.md"). Text files, PDF, Word, PowerPoint and Excel files return their text; other binary files return a short-lived download URL.',
   schema: {
     type: 'object',
     properties: {
@@ -56,6 +56,17 @@ registerTool({
     const { path, name } = splitFilePath(String(input.path ?? input.name ?? ''));
     const row = await findFile(ctx.projectId ?? null, path, name);
     if (!row) return { ok: false, content: `File not found: ${input.path ?? input.name}`, isError: true };
+    const { extractableKind, extractText } = await import('../lib/extract.js');
+    if (extractableKind(row.name, row.mime)) {
+      const max = Math.min(Math.max(Number(input.maxChars) || 50_000, 100), MAX_READ);
+      try {
+        const { body } = await getObject(row.key, 50_000_000);
+        const ex = await extractText(row.name, row.mime, body, max);
+        return { ok: true, content: ex?.text || '(no text found — it may be a scanned document)', data: { path: displayPath(row), version: row.version } };
+      } catch (e) {
+        return { ok: false, content: `Could not read text from ${displayPath(row)}: ${(e as Error).message}`, isError: true };
+      }
+    }
     if (!isTextual(row.mime, row.name)) {
       const url = await presignGet(row.key, row.name);
       return { ok: true, content: `Binary file "${displayPath(row)}" (${row.size}b, ${row.mime}). Download URL (15 min): ${url}`, data: { url } };

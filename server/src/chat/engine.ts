@@ -36,7 +36,7 @@ export const MODE_MAX_STEPS: Record<PermissionMode, number> = {
 export type ChatStreamEvent =
   | { type: 'user_message'; id: string; content: string; parentId: string | null; attachments?: Attachment[] }
   | { type: 'assistant_start'; id: string; parentId: string }
-  | { type: 'assistant_message'; id: string; content: string }
+  | { type: 'assistant_message'; id: string; content: string; usage?: { promptTokens: number; completionTokens: number; costUsd: number } | null }
   | { type: 'delta'; text: string }
   | { type: 'reasoning'; text: string }
   | { type: 'tool_call'; id: string; name: string; arguments: string }
@@ -156,6 +156,11 @@ async function hydrateAttachments(rows: ChainRow[], chain: LlmMessage[]): Promis
           for (let k = 0; k < body.length; k += 0x8000) bin += String.fromCharCode(...body.subarray(k, k + 0x8000));
           (msg.images ??= []).push({ mime: a.mime.toLowerCase().replace('jpg', 'jpeg'), data: btoa(bin) });
           notes.push(`[Attached image: ${where}]`);
+        } else if ((await import('../lib/extract.js')).extractableKind(a.name, a.mime)) {
+          const { extractText } = await import('../lib/extract.js');
+          const { body } = await getObject(await keyOf(a.fileId), 50_000_000);
+          const ex = await extractText(a.name, a.mime, body, 120_000);
+          notes.push(`[Attached file: ${where} — text extracted]\n\`\`\`\n${ex?.text || '(no text found — possibly a scanned document)'}\n\`\`\``);
         } else if (TEXTISH(a)) {
           const { body, truncated } = await getObject(await keyOf(a.fileId), 200_000);
           const text = new TextDecoder().decode(body);
@@ -331,6 +336,7 @@ async function insertMessage(values: {
   toolName?: string | null;
   toolCalls?: unknown;
   attachments?: Attachment[] | null;
+  usage?: unknown;
 }): Promise<string> {
   const [row] = await db
     .insert(messages)
@@ -338,6 +344,7 @@ async function insertMessage(values: {
       ...values,
       toolCalls: (values.toolCalls ?? null) as any,
       attachments: (values.attachments?.length ? values.attachments : null) as any,
+      usage: (values.usage ?? null) as any,
       orderNum: sql`(SELECT COALESCE(MAX(order_num), 0) + 1 FROM messages WHERE conversation_id = ${values.conversationId})`,
     })
     .returning({ id: messages.id });
@@ -442,6 +449,7 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
   const systemParts: string[] = [];
   if (project?.instructions) systemParts.push(project.instructions);
   if (agent?.instructions) systemParts.push(`You are the agent "${agent.name}".\n${agent.instructions}`);
+  if (conv.systemPrompt) systemParts.push(`Instructions for this chat:\n${conv.systemPrompt}`);
   systemParts.push(`Current time: ${new Date().toISOString()}. Permission mode: ${mode}.`);
   try {
     const idx = await skillIndex({ agentId: agent?.id ?? null, model: runtime.model });
@@ -551,7 +559,10 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
       failure = input.signal?.aborted ? null : errMsg(e);
     }
 
+    let usageRow: { promptTokens: number; completionTokens: number; costUsd: number } | null = null;
     if (usage) {
+      const { estimateCost } = await import('../usage/usage.js');
+      usageRow = { promptTokens: usage.p, completionTokens: usage.c, costUsd: await estimateCost(runtime.model, usage.p, usage.c).catch(() => 0) };
       await recordUsage({ model: runtime.model, kind: agent ? 'agent' : 'chat', promptTokens: usage.p, completionTokens: usage.c, conversationId, projectId: conv.projectId });
     }
 
@@ -565,9 +576,10 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
         content,
         reasoning: reasoning || null,
         toolCalls: toolCalls.length && !failure && !input.signal?.aborted ? toolCalls : null,
+        usage: usageRow,
       });
       leafId = assistantId;
-      yield { type: 'assistant_message', id: assistantId, content };
+      yield { type: 'assistant_message', id: assistantId, content, usage: usageRow };
     }
     if (failure) {
       yield { type: 'error', message: failure };

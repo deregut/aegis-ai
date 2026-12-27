@@ -92,6 +92,9 @@ export const conversations = pgTable('conversations', {
   title: text('title').notNull().default('New chat'),
   summary: text('summary'),
   compressedBefore: integer('compressed_before').notNull().default(0),
+  /** extra instructions for this chat only */
+  systemPrompt: text('system_prompt'),
+  pinned: boolean('pinned').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -113,6 +116,8 @@ export const messages = pgTable(
     toolCalls: jsonb('tool_calls'),
     /** files attached to a user message: [{ fileId, name, mime, size, path }] */
     attachments: jsonb('attachments'),
+    /** assistant messages: { promptTokens, completionTokens, costUsd } of the call that produced it */
+    usage: jsonb('usage'),
     orderNum: integer('order_num').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
