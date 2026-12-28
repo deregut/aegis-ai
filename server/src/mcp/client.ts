@@ -1,7 +1,7 @@
 import { db } from '../db/client.js';
 import { mcpServers } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
-import { resolveSecretRef } from '../vault/vault.js';
+import { readAttachedSecret } from '../vault/vault.js';
 import { assertPublicUrl } from '../tools/ssrf.js';
 import { getSetting } from '../settings/store.js';
 import { readSse } from '../llm/sse.js';
@@ -66,10 +66,17 @@ async function baseHeaders(server: McpServerConfig, session?: Session): Promise<
     if (session.id) headers['Mcp-Session-Id'] = session.id;
   }
   if (server.headersSecretId) {
-    const host = new URL(server.url).hostname;
-    const secret = await resolveSecretRef(server.headersSecretId, host);
-    // Never fall back to an unauthenticated request: say why the token was not sent.
-    if (!secret) throw new Error(`MCP: the saved token for "${server.name}" was not sent (it is missing from the vault or not bound to ${host}). Remove the server and add it again with the token.`);
+    // The token belongs to this server row, so it is always sent to it.
+    // Never fall back to an unauthenticated request: say why it can't be sent.
+    const r = await readAttachedSecret(server.headersSecretId);
+    if ('error' in r) {
+      throw new Error(
+        r.error === 'decrypt'
+          ? `MCP: the saved token for "${server.name}" can't be decrypted (ENCRYPTION_KEY changed since it was saved). Delete the server and add it again with the token.`
+          : `MCP: the saved token for "${server.name}" is no longer in the vault. Delete the server and add it again with the token.`,
+      );
+    }
+    const secret = r.value.trim();
     headers.Authorization = /^(bearer|basic|token)\s/i.test(secret) ? secret : `Bearer ${secret}`;
   }
   return headers;

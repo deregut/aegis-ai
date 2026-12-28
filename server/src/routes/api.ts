@@ -792,6 +792,11 @@ apiRoutes.delete('/mcp/:id', deleteMcp);
 apiRoutes.delete('/mcp/servers/:id', deleteMcp);
 apiRoutes.patch('/mcp/servers/:id', async (c) => {
   const b = await body(c, mcpCreate.partial());
+  // A token is attached to the server's host: moving the server to another host drops it.
+  if (b.url && b.headersSecretId === undefined) {
+    const [cur] = await db.select().from(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c)));
+    if (cur && new URL(cur.url).host !== new URL(b.url).host) b.headersSecretId = null;
+  }
   const [row] = await db.update(schema.mcpServers).set(b).where(eq(schema.mcpServers.id, idParam(c))).returning();
   if (!row) throw new HttpError(404, 'not found');
   invalidateMcpToolCache();

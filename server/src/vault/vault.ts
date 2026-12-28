@@ -102,6 +102,19 @@ async function decryptRow(row: SecretRow): Promise<string | null> {
 }
 
 /**
+ * Read a secret the owner attached to one specific configuration row (e.g. an
+ * MCP server's token), by id. The row itself is the binding, so no host check;
+ * callers must drop the reference when the row's host changes.
+ */
+export async function readAttachedSecret(id: string): Promise<{ value: string } | { error: 'missing' | 'decrypt' }> {
+  if (!UUID_RE.test(id)) return { error: 'missing' };
+  const [row] = await db.select().from(secrets).where(eq(secrets.id, id)).limit(1);
+  if (!row) return { error: 'missing' };
+  const value = await decryptRow(row);
+  return value == null ? { error: 'decrypt' } : { value };
+}
+
+/**
  * Pure selection logic (exported for tests): which secret may be sent to `host`?
  * Matches by id, name or kind, and ALWAYS requires the host to be in the
  * secret's allowedDomains. A secret with no domains can never be sent by a
