@@ -66,10 +66,32 @@ async function baseHeaders(server: McpServerConfig, session?: Session): Promise<
     if (session.id) headers['Mcp-Session-Id'] = session.id;
   }
   if (server.headersSecretId) {
-    const secret = await resolveSecretRef(server.headersSecretId, new URL(server.url).hostname);
-    if (secret) headers.Authorization = /^(bearer|basic|token)\s/i.test(secret) ? secret : `Bearer ${secret}`;
+    const host = new URL(server.url).hostname;
+    const secret = await resolveSecretRef(server.headersSecretId, host);
+    // Never fall back to an unauthenticated request: say why the token was not sent.
+    if (!secret) throw new Error(`MCP: the saved token for "${server.name}" was not sent (it is missing from the vault or not bound to ${host}). Remove the server and add it again with the token.`);
+    headers.Authorization = /^(bearer|basic|token)\s/i.test(secret) ? secret : `Bearer ${secret}`;
   }
   return headers;
+}
+
+/** An HTTP failure with what the server said, so the cause is visible in the UI. */
+async function httpError(step: string, res: Response, headers: Record<string, string>): Promise<Error> {
+  let body = '';
+  try {
+    body = (await res.text()).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+  } catch {
+    /* body unreadable */
+  }
+  const parts = [`MCP ${step} HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`];
+  parts.push(headers.Authorization ? 'token sent' : 'no token sent');
+  const auth = res.headers.get('www-authenticate');
+  if (auth) parts.push(`WWW-Authenticate: ${auth.slice(0, 200)}`);
+  const via = res.headers.get('server') ?? res.headers.get('via');
+  if (via) parts.push(`server: ${via.slice(0, 60)}`);
+  if (res.redirected) parts.push(`redirected to ${res.url}`);
+  if (body) parts.push(`response: ${body}`);
+  return new Error(parts.join(' · '));
 }
 
 /** Read a JSON-RPC response with the given id from a JSON or SSE body. */
@@ -99,9 +121,10 @@ async function readResponse(res: Response, id: number, signal?: AbortSignal): Pr
 async function initialize(server: McpServerConfig, signal?: AbortSignal): Promise<Session> {
   await checkUrl(server.url);
   const id = rpcId++;
+  const initHeaders = await baseHeaders(server);
   const res = await fetch(server.url, {
     method: 'POST',
-    headers: await baseHeaders(server),
+    headers: initHeaders,
     body: JSON.stringify({
       jsonrpc: '2.0',
       id,
@@ -110,7 +133,7 @@ async function initialize(server: McpServerConfig, signal?: AbortSignal): Promis
     }),
     signal,
   });
-  if (!res.ok) throw new Error(`MCP initialize HTTP ${res.status}`);
+  if (!res.ok) throw await httpError('initialize', res, initHeaders);
   const sessionId = res.headers.get('mcp-session-id') ?? undefined;
   const msg = await readResponse(res, id, signal);
   if (msg?.error) throw new Error(msg.error.message ?? 'MCP initialize error');
@@ -139,9 +162,10 @@ export async function mcpRequest(server: McpServerConfig, method: string, params
   for (let attempt = 0; attempt < 2; attempt++) {
     const session = await getSession(server, signal);
     const id = rpcId++;
+    const reqHeaders = await baseHeaders(server, session);
     const res = await fetch(server.url, {
       method: 'POST',
-      headers: await baseHeaders(server, session),
+      headers: reqHeaders,
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? {} }),
       signal,
     });
@@ -151,7 +175,7 @@ export async function mcpRequest(server: McpServerConfig, method: string, params
       await res.body?.cancel();
       continue;
     }
-    if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
+    if (!res.ok) throw await httpError(method, res, reqHeaders);
     session.at = Date.now();
     const msg = await readResponse(res, id, signal);
     if (msg?.error) throw new Error(msg.error.message ?? 'MCP error');
