@@ -3,14 +3,13 @@ import { api } from '../api/client';
 import { t } from '../i18n';
 import { Button, Input, Card, Select, PageHeader, Empty } from '../components/ui';
 
-interface McpServer { id: string; name: string; transport: string; url: string; headersSecretId?: string | null; enabled: boolean }
-interface Secret { id: string; name: string }
+interface McpServer { id: string; name: string; transport: string; url: string; headersSecretId?: string | null; enabled: boolean; hasToken?: boolean; tokenMissing?: boolean }
 
 export default function McpPage() {
   const [list, setList] = useState<McpServer[]>([]);
-  const [secrets, setSecrets] = useState<Secret[]>([]);
   const [form, setForm] = useState({ name: '', url: '', token: '' });
   const [tools, setTools] = useState<Record<string, string>>({});
+  const [newToken, setNewToken] = useState<Record<string, string>>({});
   const [err, setErr] = useState('');
 
   const load = () =>
@@ -22,20 +21,14 @@ export default function McpPage() {
         return l;
       })
       .catch(() => [] as McpServer[]);
-  useEffect(() => { load(); api<Secret[]>('/secrets').then(setSecrets).catch(() => {}); }, []);
+  useEffect(() => { load(); }, []);
 
   const add = async () => {
     if (!form.name || !form.url) return;
     setErr('');
     try {
-      let headersSecretId: string | null = null;
-      if (form.token.trim()) {
-        // Store the token encrypted, bound to this server's host.
-        const host = new URL(form.url).hostname;
-        const sec = await api<{ id: string }>('/secrets', { method: 'POST', body: JSON.stringify({ name: `mcp-${form.name}-${Date.now().toString(36)}`, kind: 'mcp', value: form.token.trim(), allowedDomains: [host] }) });
-        headersSecretId = sec.id;
-      }
-      await api('/mcp', { method: 'POST', body: JSON.stringify({ name: form.name, url: form.url, transport: 'http', headersSecretId }) });
+      // The server saves the token encrypted in the Secrets Vault and attaches it to this server.
+      await api('/mcp', { method: 'POST', body: JSON.stringify({ name: form.name.trim(), url: form.url.trim(), transport: 'http', token: form.token.trim() || undefined }) });
       setForm({ name: '', url: '', token: '' });
       load();
     } catch (e: any) {
@@ -49,6 +42,16 @@ export default function McpPage() {
       setTools((p) => ({ ...p, [s.id]: `Connected · ${r.length} tool${r.length === 1 ? '' : 's'}\n` + (r.map((x) => `• ${x.name}${x.description ? ` — ${x.description.split('\n')[0]}` : ''}`).join('\n') || '(no tools)') }));
     } catch (e: any) {
       setTools((p) => ({ ...p, [s.id]: `error: ${e.message}` }));
+    }
+  };
+  const saveToken = async (s: McpServer) => {
+    setErr('');
+    try {
+      await api(`/mcp/servers/${s.id}`, { method: 'PATCH', body: JSON.stringify({ token: (newToken[s.id] ?? '').trim() }) });
+      setNewToken((p) => ({ ...p, [s.id]: '' }));
+      load();
+    } catch (e: any) {
+      setErr(e.message);
     }
   };
   const toggle = async (s: McpServer) => {
@@ -84,6 +87,13 @@ export default function McpPage() {
           }
         >
           <div style={{ fontSize: 13, color: '#9ca3af' }}>{s.url}</div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '6px 0', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12, color: s.tokenMissing ? '#f87171' : '#6b7280' }}>
+              {s.hasToken ? 'Token saved in Secrets Vault' : s.tokenMissing ? 'Token missing from Secrets Vault' : 'No token'}
+            </span>
+            <Input type="password" autoComplete="off" placeholder={s.hasToken ? 'replace token' : 'Bearer token'} value={newToken[s.id] ?? ''} onChange={(e) => setNewToken((p) => ({ ...p, [s.id]: e.target.value }))} style={{ width: 240 }} />
+            <Button variant="ghost" disabled={!(newToken[s.id] ?? '').trim()} onClick={() => saveToken(s)}>Save token</Button>
+          </div>
           {tools[s.id] && <pre style={{ fontSize: 12, color: tools[s.id].startsWith('error:') ? '#f87171' : '#cbd5e1', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{tools[s.id]}</pre>}
         </Card>
       ))}

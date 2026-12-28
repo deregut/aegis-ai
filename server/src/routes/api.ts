@@ -772,35 +772,75 @@ apiRoutes.get('/skills/:name/SKILL.md', async (c) => {
 });
 
 // ── MCP (client side: remote servers) ────────────────────────────────────────
-const mcpCreate = z.object({ name: z.string().min(1).max(100), transport: z.enum(['http']).default('http'), url: z.string().url().max(2000), headersSecretId: zUuidOrNull, enabled: z.boolean().optional() });
+const mcpCreate = z.object({
+  name: z.string().min(1).max(100),
+  transport: z.enum(['http']).default('http'),
+  url: z.string().url().max(2000),
+  headersSecretId: zUuidOrNull,
+  /** Token typed in the UI: saved encrypted in the Secrets Vault on the server and attached to this server. */
+  token: z.string().max(10_000).optional(),
+  enabled: z.boolean().optional(),
+});
+
+/** Save a typed MCP token in the vault (bound to the server's host) and return its id. */
+async function saveMcpToken(name: string, url: string, token: string): Promise<string> {
+  const host = new URL(url).hostname;
+  const sec = await createSecret({ name: `mcp-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}-${Date.now().toString(36)}`, kind: 'mcp', value: token, allowedDomains: [host] });
+  return sec.id;
+}
+
+/** Delete a token Aegis created for an MCP server (kind 'mcp'); tokens the owner made by hand are kept. */
+async function dropMcpToken(id: string | null | undefined): Promise<void> {
+  if (!id) return;
+  const [row] = await db.select({ kind: schema.secrets.kind }).from(schema.secrets).where(eq(schema.secrets.id, id));
+  if (row?.kind === 'mcp') await deleteSecret(id);
+}
+
+/** A server row for the UI: never the token, only whether one is saved and still in the vault. */
+async function mcpView(rows: (typeof schema.mcpServers.$inferSelect)[]) {
+  const ids = rows.map((r) => r.headersSecretId).filter(Boolean) as string[];
+  const found = ids.length ? new Set((await db.select({ id: schema.secrets.id }).from(schema.secrets).where(inArray(schema.secrets.id, ids))).map((r) => r.id)) : new Set<string>();
+  return rows.map((r) => ({ ...r, hasToken: !!r.headersSecretId && found.has(r.headersSecretId), tokenMissing: !!r.headersSecretId && !found.has(r.headersSecretId) }));
+}
+
 const createMcp = async (c: Context) => {
   const b = await body(c, mcpCreate);
-  const [row] = await db.insert(schema.mcpServers).values({ name: b.name, transport: b.transport, url: b.url, headersSecretId: b.headersSecretId ?? null, enabled: b.enabled ?? true }).returning();
+  const token = b.token?.trim();
+  const headersSecretId = token ? await saveMcpToken(b.name, b.url, token) : (b.headersSecretId ?? null);
+  const [row] = await db.insert(schema.mcpServers).values({ name: b.name, transport: b.transport, url: b.url, headersSecretId, enabled: b.enabled ?? true }).returning();
   invalidateMcpToolCache();
-  return c.json(row, 201);
+  return c.json((await mcpView([row]))[0], 201);
 };
 const deleteMcp = async (c: Context) => {
-  await db.delete(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c)));
+  const [row] = await db.delete(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c))).returning();
+  await dropMcpToken(row?.headersSecretId);
   invalidateMcpToolCache();
   return c.json({ ok: true });
 };
-apiRoutes.get('/mcp', async (c) => c.json(await db.select().from(schema.mcpServers).orderBy(asc(schema.mcpServers.name))));
+apiRoutes.get('/mcp', async (c) => c.json(await mcpView(await db.select().from(schema.mcpServers).orderBy(asc(schema.mcpServers.name)))));
 apiRoutes.get('/mcp/servers', async (c) => c.json(await listMcpServers()));
 apiRoutes.post('/mcp', createMcp);
 apiRoutes.post('/mcp/servers', createMcp);
 apiRoutes.delete('/mcp/:id', deleteMcp);
 apiRoutes.delete('/mcp/servers/:id', deleteMcp);
 apiRoutes.patch('/mcp/servers/:id', async (c) => {
-  const b = await body(c, mcpCreate.partial());
-  // A token is attached to the server's host: moving the server to another host drops it.
-  if (b.url && b.headersSecretId === undefined) {
-    const [cur] = await db.select().from(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c)));
-    if (cur && new URL(cur.url).host !== new URL(b.url).host) b.headersSecretId = null;
+  const { token: rawToken, ...b } = await body(c, mcpCreate.partial());
+  const [cur] = await db.select().from(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c)));
+  if (!cur) throw new HttpError(404, 'not found');
+  const url = b.url ?? cur.url;
+  if (rawToken !== undefined) {
+    // New token typed (or '' to remove it): replace the saved one.
+    const token = rawToken.trim();
+    await dropMcpToken(cur.headersSecretId);
+    b.headersSecretId = token ? await saveMcpToken(b.name ?? cur.name, url, token) : null;
+  } else if (b.url && b.headersSecretId === undefined && new URL(cur.url).host !== new URL(b.url).host) {
+    // A token is attached to the server's host: moving the server to another host drops it.
+    await dropMcpToken(cur.headersSecretId);
+    b.headersSecretId = null;
   }
   const [row] = await db.update(schema.mcpServers).set(b).where(eq(schema.mcpServers.id, idParam(c))).returning();
-  if (!row) throw new HttpError(404, 'not found');
   invalidateMcpToolCache();
-  return c.json(row);
+  return c.json((await mcpView([row]))[0]);
 });
 apiRoutes.get('/mcp/servers/:id/tools', async (c) => {
   const server = await getMcpServer(idParam(c));
