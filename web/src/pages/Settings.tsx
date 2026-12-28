@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import { t } from '../i18n';
 import { Button, Card, Input, PageHeader, Select } from '../components/ui';
 import RunLimits from '../components/RunLimits';
+import { getThemePref, setThemePref, type ThemePref } from '../theme';
 import { ChatProviders, SingleService, allChatModels, type ChatProviderRow } from './ProviderSettings';
 
 interface Secret { id: string; name: string; allowedDomains: string[] }
@@ -17,6 +18,7 @@ export default function SettingsPage() {
   const [imageKey, setImageKey] = useState('');
   const [chatList, setChatList] = useState<ChatProviderRow[]>([]);
   const modelChoices = allChatModels(chatList);
+  const [theme, setTheme] = useState<ThemePref>(getThemePref);
 
   useEffect(() => {
     api<Secret[]>('/secrets').then(setSecrets).catch(() => {});
@@ -141,8 +143,20 @@ export default function SettingsPage() {
             <input type="checkbox" checked={!!s.mcp_allow_private_hosts} onChange={(e) => setS({ ...s, mcp_allow_private_hosts: e.target.checked })} />
             Allow MCP servers on private/LAN addresses
           </label>
-          {msg && <div style={{ fontSize: 13, color: msg === 'Saved.' ? '#4ade80' : '#f87171' }}>{msg}</div>}
+          {msg && <div style={{ fontSize: 13, color: msg === 'Saved.' ? 'var(--ok)' : 'var(--danger)' }}>{msg}</div>}
         </div>
+      </Card>
+
+      <Card title={t('settings.appearance')}>
+        <label style={{ ...lbl, maxWidth: 320 }}>
+          {t('settings.theme')}
+          <Select value={theme} onChange={(e) => { const v = e.target.value as ThemePref; setTheme(v); setThemePref(v); }}>
+            <option value="system">{t('settings.theme.system')}</option>
+            <option value="light">{t('settings.theme.light')}</option>
+            <option value="dark">{t('settings.theme.dark')}</option>
+          </Select>
+          <span style={{ fontSize: 12, color: 'var(--faint)' }}>{t('settings.themeHint')}</span>
+        </label>
       </Card>
 
       <Card title="Account">
@@ -153,10 +167,10 @@ export default function SettingsPage() {
           <Button variant="ghost" onClick={async () => { await api('/auth/logout', { method: 'POST', body: '{}' }); location.href = '/login'; }}>Log out</Button>
           <Button variant="danger" onClick={async () => { if (confirm('Sign out every session, including this one?')) { await api('/auth/logout-all', { method: 'POST', body: '{}' }); location.href = '/login'; } }}>Log out everywhere</Button>
         </div>
-        {pwMsg && <div style={{ fontSize: 13, color: pwMsg.startsWith('Password changed') ? '#4ade80' : '#f87171', marginTop: 8 }}>{pwMsg}</div>}
+        {pwMsg && <div style={{ fontSize: 13, color: pwMsg.startsWith('Password changed') ? 'var(--ok)' : 'var(--danger)', marginTop: 8 }}>{pwMsg}</div>}
       </Card>
     </div>
   );
 }
 
-const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: '#9ca3af' };
+const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: 'var(--muted)' };

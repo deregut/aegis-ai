@@ -81,7 +81,7 @@ export default function SchedulesPage() {
           </div>
           <Textarea placeholder="Prompt to run (e.g. Summarise yesterday's new files)" value={form.prompt} onChange={(e) => setForm({ ...form, prompt: e.target.value })} />
           <Button onClick={add} disabled={!form.name || !form.prompt.trim()}>{t('common.add')}</Button>
-          {err && <div style={{ color: '#f87171' }}>{err}</div>}
+          {err && <div style={{ color: 'var(--danger)' }}>{err}</div>}
         </div>
       </Card>
       {!list.length && <Empty>No schedules yet. Example: every weekday at 09:00, “Summarise yesterday’s new files”.</Empty>}
@@ -96,8 +96,8 @@ export default function SchedulesPage() {
             </>
           }
         >
-          <div style={{ fontSize: 13, color: '#9ca3af' }}>{describe(s)} · next: {s.nextRunAt ? new Date(s.nextRunAt).toLocaleString() : '—'}</div>
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4, whiteSpace: 'pre-wrap' }}>{s.payload?.prompt}</div>
+          <div style={{ fontSize: 13, color: 'var(--muted)' }}>{describe(s)} · next: {s.nextRunAt ? new Date(s.nextRunAt).toLocaleString() : '—'}</div>
+          <div style={{ fontSize: 12, color: 'var(--faint)', marginTop: 4, whiteSpace: 'pre-wrap' }}>{s.payload?.prompt}</div>
         </Card>
       ))}
     </div>

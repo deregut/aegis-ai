@@ -40,6 +40,34 @@ const catalog: Record<string, Record<string, string>> = {
     'chat.reasoning': 'Reasoning',
     'chat.thinking': 'Thinking…',
     'chat.noConversation': 'Select or create a conversation',
+    'chat.pin': 'Pin',
+    'chat.unpin': 'Unpin',
+    'chat.pinned': 'Pinned',
+    'chat.systemPrompt': 'System prompt for this chat',
+    'chat.systemPromptHint': 'Applied on top of the project and agent instructions, for every reply in this chat.',
+    'chat.systemPromptPlaceholder': 'e.g. Answer briefly, in French.',
+    'chat.systemPromptSaved': 'System prompt saved.',
+    'chat.systemPromptActive': 'chat prompt',
+    'chat.import': 'Import',
+    'chat.importTitle': 'Import conversations (Aegis Markdown export or JSON)',
+    'chat.imported': 'Imported {n} conversation(s).',
+
+    'prompts.library': 'Prompts',
+    'prompts.title': 'Prompt library',
+    'prompts.empty': 'No saved prompts yet. Write one below, or save what is in the message box.',
+    'prompts.insert': 'Insert',
+    'prompts.saveCurrent': 'Save message box as prompt',
+    'prompts.name': 'Title',
+    'prompts.content': 'Prompt text',
+    'prompts.new': 'New prompt',
+    'prompts.confirmDelete': 'Delete this prompt?',
+
+    'settings.appearance': 'Appearance',
+    'settings.theme': 'Theme',
+    'settings.theme.system': 'System (follow the device)',
+    'settings.theme.light': 'Light',
+    'settings.theme.dark': 'Dark',
+    'settings.themeHint': 'Saved in this browser.',
 
     'projects.new': 'New project',
     'projects.name': 'Name',
@@ -61,6 +89,7 @@ const catalog: Record<string, Record<string, string>> = {
     'kb.new': 'New knowledge base',
     'kb.ingest': 'Ingest',
     'kb.parsing': 'Parsing & chunking in browser…',
+    'kb.uploadingDocs': 'Uploading PDF / Word files to extract their text…',
 
     'memory.global': 'Global',
     'memory.project': 'Project',
@@ -71,6 +100,20 @@ const catalog: Record<string, Record<string, string>> = {
     'mcp.addServer': 'Add MCP server',
     'mcp.transport': 'Transport',
     'mcp.url': 'URL',
+    'mcp.auth': 'Authentication',
+    'mcp.auth.token': 'Bearer token (or none)',
+    'mcp.auth.oauth': 'OAuth sign-in',
+    'mcp.oauth.connect': 'Connect',
+    'mcp.oauth.reconnect': 'Sign in again',
+    'mcp.oauth.disconnect': 'Disconnect',
+    'mcp.oauth.connected': 'Signed in with OAuth (tokens in Secrets Vault)',
+    'mcp.oauth.notConnected': 'OAuth: not signed in yet',
+    'mcp.oauth.clientId': 'Client ID (only if the server has no dynamic registration)',
+    'mcp.oauth.clientSecret': 'Client secret (optional)',
+    'mcp.oauth.redirectHint': 'Redirect URI to register with the provider:',
+    'mcp.oauth.done': 'Signed in to the MCP server.',
+    'mcp.oauth.failed': 'OAuth sign-in failed:',
+    'mcp.oauth.useOAuth': 'Use OAuth sign-in',
 
     'console.agents': 'Agents',
     'console.tasks': 'Tasks',
@@ -133,9 +176,10 @@ const registry: LocaleCode[] = ['en'];
 
 let current: LocaleCode = 'en';
 
-/** Translate a key. Falls back to 'en', then to the key itself. */
-export function t(key: string): string {
-  return catalog[current]?.[key] ?? catalog.en[key] ?? key;
+/** Translate a key. Falls back to 'en', then to the key itself. `{name}` placeholders are filled from `vars`. */
+export function t(key: string, vars?: Record<string, string | number>): string {
+  const s = catalog[current]?.[key] ?? catalog.en[key] ?? key;
+  return vars ? s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m)) : s;
 }
 
 export function setLocale(code: LocaleCode) {

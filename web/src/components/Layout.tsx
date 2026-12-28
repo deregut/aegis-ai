@@ -11,9 +11,9 @@ const NAV: { group: string; items: [string, string][] }[] = [
 
 export const iconBtn: React.CSSProperties = {
   background: 'transparent',
-  border: '1px solid #1f2937',
+  border: '1px solid var(--border)',
   borderRadius: 8,
-  color: '#cbd5e1',
+  color: 'var(--text-2)',
   cursor: 'pointer',
   padding: '6px 10px',
   fontSize: 15,
@@ -37,8 +37,8 @@ export default function Layout() {
     <aside
       style={{
         width: 220,
-        background: '#0d1526',
-        borderRight: '1px solid #1f2937',
+        background: 'var(--bg-sidebar)',
+        borderRight: '1px solid var(--border)',
         padding: '12px 8px',
         overflowY: 'auto',
         flexShrink: 0,
@@ -46,14 +46,14 @@ export default function Layout() {
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', padding: '4px 6px 12px 10px' }}>
-        <div style={{ fontWeight: 700, fontSize: 16, color: '#a5b4fc', flex: 1 }}>{t('app.name')}</div>
+        <div style={{ fontWeight: 700, fontSize: 16, color: 'var(--accent-text)', flex: 1 }}>{t('app.name')}</div>
         <button onClick={() => setOpen(false)} style={iconBtn} title="Hide menu" aria-label="Hide menu">
           {mobile ? '✕' : '«'}
         </button>
       </div>
       {NAV.map((g) => (
         <div key={g.group} style={{ marginBottom: 10 }}>
-          <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.6, color: '#475569', padding: '6px 10px 4px' }}>{g.group}</div>
+          <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.6, color: 'var(--fainter)', padding: '6px 10px 4px' }}>{g.group}</div>
           {g.items.map(([path, key]) => (
             <NavLink
               key={path}
@@ -64,7 +64,7 @@ export default function Layout() {
                 borderRadius: 6,
                 marginBottom: 2,
                 textDecoration: 'none',
-                color: isActive ? '#fff' : '#94a3b8',
+                color: isActive ? '#fff' : 'var(--muted-2)',
                 background: isActive ? '#3730a3' : 'transparent',
                 fontSize: 14,
               })}
@@ -83,9 +83,9 @@ export default function Layout() {
       {mobile && open && <div onClick={() => setOpen(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 30 }} />}
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
         {(mobile || !open) && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: mobile ? '8px 12px' : '10px 20px 0', borderBottom: mobile ? '1px solid #1f2937' : 'none' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: mobile ? '8px 12px' : '10px 20px 0', borderBottom: mobile ? '1px solid var(--border)' : 'none' }}>
             <button onClick={() => setOpen(true)} style={iconBtn} title="Show menu" aria-label="Show menu">☰</button>
-            {mobile && <span style={{ fontWeight: 600, color: '#e5e7eb' }}>{current ? t(current[1]) : t('app.name')}</span>}
+            {mobile && <span style={{ fontWeight: 600, color: 'var(--text)' }}>{current ? t(current[1]) : t('app.name')}</span>}
           </div>
         )}
         <main style={{ flex: 1, overflowY: 'auto', padding: mobile ? 12 : 20, minHeight: 0 }}>

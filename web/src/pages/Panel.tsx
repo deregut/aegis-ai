@@ -23,7 +23,7 @@ export default function PanelPage() {
       </div>
       <Card title={t('panel.counts')}>
         {Object.entries(status?.counts ?? {}).map(([k, v]) => (
-          <div key={k} style={{ display: 'flex', fontSize: 13, color: '#cbd5e1', padding: '2px 0' }}>
+          <div key={k} style={{ display: 'flex', fontSize: 13, color: 'var(--text-2)', padding: '2px 0' }}>
             <span style={{ flex: 1 }}>{k}</span>
             <span>{String(v)}</span>
           </div>

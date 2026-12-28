@@ -6,7 +6,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0b0f1a" />
     <title>Aegis AI</title>
-    <style>html,body,#root{height:100%;background:#0b0f1a;color:#e5e7eb;margin:0;font-family:ui-sans-serif,system-ui,sans-serif}</style>
+    <style>html,body,#root{height:100%;background:#0b0f1a;color:#e5e7eb;margin:0;font-family:ui-sans-serif,system-ui,sans-serif}html[data-theme=light],html[data-theme=light] body{background:#f8fafc;color:#1f2937}</style>
+    <!-- Apply the saved theme (light / dark / system) before the first paint. Keep in sync with src/theme.ts. -->
+    <script>(function(){try{var p=localStorage.getItem('aegis.theme')||'dark';var l=p==='light'||(p==='system'&&window.matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.setAttribute('data-theme',l?'light':'dark');}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
   </head>
   <body>
     <div id="root"></div>

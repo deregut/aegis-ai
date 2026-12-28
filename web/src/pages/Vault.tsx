@@ -50,37 +50,37 @@ export default function VaultPage() {
           </div>
           <Input type="password" autoComplete="off" placeholder={t('vault.value')} value={form.value} onChange={(e) => setForm({ ...form, value: e.target.value })} />
           <Input placeholder={`${t('vault.allowedDomains')} — required for tools, e.g. api.example.com`} value={form.allowedDomains} onChange={(e) => setForm({ ...form, allowedDomains: e.target.value })} />
-          <div style={{ fontSize: 12, color: '#6b7280' }}>
+          <div style={{ fontSize: 12, color: 'var(--faint)' }}>
             The value is encrypted and never shown again. The model can only use a secret (via {'{{secret:name}}'} in http_request) for the hosts listed here; a secret without domains can only be attached explicitly to a provider or MCP server.
           </div>
           <Button onClick={add} disabled={!form.name || !form.value}>{t('common.add')}</Button>
-          {err && <div style={{ color: '#f87171' }}>{err}</div>}
+          {err && <div style={{ color: 'var(--danger)' }}>{err}</div>}
         </div>
       </Card>
       {list.map((s) => (
         <Card key={s.id} title={s.name}
           actions={<Button variant="danger" onClick={async () => { if (confirm(`Delete secret ${s.name}?`)) { await api(`/secrets/${s.id}`, { method: 'DELETE' }); load(); } }}>{t('common.delete')}</Button>}
         >
-          <div style={{ fontSize: 13, color: '#9ca3af' }}>{s.kind} · {s.allowedDomains?.length ? s.allowedDomains.join(', ') : 'no domains (explicit provider/MCP use only)'}</div>
+          <div style={{ fontSize: 13, color: 'var(--muted)' }}>{s.kind} · {s.allowedDomains?.length ? s.allowedDomains.join(', ') : 'no domains (explicit provider/MCP use only)'}</div>
         </Card>
       ))}
 
-      <h3 style={{ color: '#f1f5f9' }}>API tokens</h3>
+      <h3 style={{ color: 'var(--text-strong)' }}>API tokens</h3>
       <Card title="Bearer tokens for MCP clients, A2A agents and scripts">
         <div style={{ display: 'flex', gap: 8 }}>
           <Input placeholder="token name" value={tokenName} onChange={(e) => setTokenName(e.target.value)} />
           <Button onClick={createToken} disabled={!tokenName.trim()}>Create</Button>
         </div>
         {newToken && (
-          <div style={{ marginTop: 10, fontSize: 13, color: '#fbbf24' }}>
-            Copy it now, it won't be shown again: <code style={{ userSelect: 'all', color: '#e5e7eb' }}>{newToken}</code>
+          <div style={{ marginTop: 10, fontSize: 13, color: 'var(--warn)' }}>
+            Copy it now, it won't be shown again: <code style={{ userSelect: 'all', color: 'var(--text)' }}>{newToken}</code>
           </div>
         )}
         {tokens.map((tk) => (
-          <div key={tk.id} style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: '#cbd5e1', borderTop: '1px solid #1f2937', padding: '6px 0', marginTop: 6 }}>
+          <div key={tk.id} style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: 'var(--text-2)', borderTop: '1px solid var(--border)', padding: '6px 0', marginTop: 6 }}>
             <strong style={{ width: 160 }}>{tk.name}</strong>
-            <code style={{ flex: 1, color: '#9ca3af' }}>{tk.prefix}…</code>
-            <span style={{ color: '#6b7280' }}>{tk.lastUsedAt ? `used ${new Date(tk.lastUsedAt).toLocaleString()}` : 'never used'}</span>
+            <code style={{ flex: 1, color: 'var(--muted)' }}>{tk.prefix}…</code>
+            <span style={{ color: 'var(--faint)' }}>{tk.lastUsedAt ? `used ${new Date(tk.lastUsedAt).toLocaleString()}` : 'never used'}</span>
             <Button variant="danger" onClick={async () => { if (confirm(`Revoke token "${tk.name}"? Clients using it stop working.`)) { await api(`/tokens/${tk.id}`, { method: 'DELETE' }); load(); } }}>Revoke</Button>
           </div>
         ))}

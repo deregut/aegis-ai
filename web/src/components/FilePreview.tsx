@@ -79,7 +79,7 @@ export default function FilePreview({ file, onClose, onDownload }: { file: Previ
   let body: React.ReactNode;
   if (!kind) body = <div style={empty}>No preview for this file type. Download it to open it.</div>;
   else if (tooBig) body = <div style={empty}>This file is too large to preview. Download it to open it.</div>;
-  else if (err) body = <div style={{ ...empty, color: '#f87171' }}>{err}</div>;
+  else if (err) body = <div style={{ ...empty, color: 'var(--danger)' }}>{err}</div>;
   else if (kind === 'image') body = <img src={src} alt={file.name} style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', margin: 'auto', display: 'block' }} />;
   else if (kind === 'pdf') body = <iframe src={src} title={file.name} style={{ width: '100%', height: '100%', border: 0, background: '#fff' }} />;
   else if (kind === 'audio') body = <audio src={src} controls style={{ width: '100%', marginTop: 40 }} />;
@@ -87,7 +87,7 @@ export default function FilePreview({ file, onClose, onDownload }: { file: Previ
   else if (text === null) body = <div style={empty}>Loading…</div>;
   else if (kind === 'markdown')
     body = (
-      <div className="markdown-body" style={{ color: '#e5e7eb', padding: '4px 8px' }}>
+      <div className="markdown-body" style={{ color: 'var(--text)', padding: '4px 8px' }}>
         <MdInner>{text}</MdInner>
       </div>
     );
@@ -95,12 +95,12 @@ export default function FilePreview({ file, onClose, onDownload }: { file: Previ
     const rows = parseCsv(text, file.name.toLowerCase().endsWith('.tsv') ? '\t' : ',');
     body = (
       <div style={{ overflow: 'auto' }}>
-        <table style={{ borderCollapse: 'collapse', fontSize: 13, color: '#e5e7eb' }}>
+        <table style={{ borderCollapse: 'collapse', fontSize: 13, color: 'var(--text)' }}>
           <tbody>
             {rows.map((r, i) => (
-              <tr key={i} style={{ background: i === 0 ? '#1f2937' : 'transparent' }}>
+              <tr key={i} style={{ background: i === 0 ? 'var(--border)' : 'transparent' }}>
                 {r.map((c, j) => (
-                  <td key={j} style={{ border: '1px solid #1f2937', padding: '4px 8px', whiteSpace: 'nowrap' }}>{c}</td>
+                  <td key={j} style={{ border: '1px solid var(--border)', padding: '4px 8px', whiteSpace: 'nowrap' }}>{c}</td>
                 ))}
               </tr>
             ))}
@@ -109,13 +109,13 @@ export default function FilePreview({ file, onClose, onDownload }: { file: Previ
         {rows.length >= 500 && <div style={{ ...empty, marginTop: 8 }}>Showing the first 500 rows.</div>}
       </div>
     );
-  } else body = <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 13, color: '#e5e7eb', fontFamily: 'ui-monospace, monospace' }}>{text}</pre>;
+  } else body = <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 13, color: 'var(--text)', fontFamily: 'ui-monospace, monospace' }}>{text}</pre>;
 
   return (
     <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
-      <div onClick={(e) => e.stopPropagation()} style={{ background: '#0f172a', border: '1px solid #1f2937', borderRadius: 12, width: 'min(1100px, 100%)', height: 'min(88vh, 100%)', display: 'flex', flexDirection: 'column' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 14px', borderBottom: '1px solid #1f2937' }}>
-          <div style={{ flex: 1, minWidth: 0, fontWeight: 600, color: '#f1f5f9', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file.name}</div>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: 'var(--panel-2)', border: '1px solid var(--border)', borderRadius: 12, width: 'min(1100px, 100%)', height: 'min(88vh, 100%)', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 14px', borderBottom: '1px solid var(--border)' }}>
+          <div style={{ flex: 1, minWidth: 0, fontWeight: 600, color: 'var(--text-strong)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file.name}</div>
           <Button variant="ghost" onClick={onDownload}>Download</Button>
           <Button variant="ghost" onClick={onClose}>Close</Button>
         </div>
@@ -125,4 +125,4 @@ export default function FilePreview({ file, onClose, onDownload }: { file: Previ
   );
 }
 
-const empty: React.CSSProperties = { color: '#94a3b8', fontSize: 14, textAlign: 'center', marginTop: 40 };
+const empty: React.CSSProperties = { color: 'var(--muted-2)', fontSize: 14, textAlign: 'center', marginTop: 40 };

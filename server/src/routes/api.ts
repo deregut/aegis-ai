@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import { db } from '../db/client.js';
+import { db, runInTransaction } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { eq, and, asc, desc, sql, isNull, inArray } from 'drizzle-orm';
 import { runTurn, walkChain, type ChainRow, type RunTurnInput } from '../chat/engine.js';
@@ -34,6 +34,7 @@ import {
   resolveMentions,
 } from '../console/console.js';
 import { listMcpServers, getMcpServer, mcpListTools, mcpCallTool, invalidateMcpToolCache } from '../mcp/client.js';
+import { dropOAuthSecret, startOAuth, CALLBACK_PATH } from '../mcp/oauth.js';
 import { computeNextRun, validateRule, type CronRule } from '../scheduler/cron.js';
 import { registerUploadedFile, restoreFileVersion, softDeleteFile, normalizeFolderPath } from '../files/service.js';
 import { ingestChunks, chunkText } from '../tools/kb.js';
@@ -135,25 +136,101 @@ apiRoutes.get('/conversations', async (c) => {
       sql`(${schema.conversations.title} ILIKE ${like} OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = ${schema.conversations.id} AND m.role IN ('user','assistant') AND m.content ILIKE ${like}))`,
     );
   }
-  const rows = await db.select().from(schema.conversations).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.conversations.updatedAt)).limit(limit);
+  const rows = await db
+    .select()
+    .from(schema.conversations)
+    .where(conds.length ? and(...conds) : undefined)
+    .orderBy(desc(schema.conversations.pinned), desc(schema.conversations.updatedAt))
+    .limit(limit);
   return c.json(rows);
 });
 
 apiRoutes.post('/conversations', async (c) => {
-  const b = await body(c, z.object({ projectId: zUuidOrNull, title: z.string().max(200).optional() }));
-  const [row] = await db.insert(schema.conversations).values({ projectId: b.projectId ?? null, title: b.title || 'New chat' }).returning();
+  const b = await body(c, z.object({ projectId: zUuidOrNull, title: z.string().max(200).optional(), systemPrompt: z.string().max(20_000).optional() }));
+  const [row] = await db.insert(schema.conversations).values({ projectId: b.projectId ?? null, title: b.title || 'New chat', systemPrompt: b.systemPrompt ?? '' }).returning();
   return c.json(row, 201);
 });
 
 apiRoutes.patch('/conversations/:id', async (c) => {
-  const b = await body(c, z.object({ title: z.string().min(1).max(200).optional(), projectId: zUuidOrNull }));
+  const b = await body(
+    c,
+    z.object({
+      title: z.string().min(1).max(200).optional(),
+      projectId: zUuidOrNull,
+      /** this chat's own system prompt ('' clears it) */
+      systemPrompt: z.string().max(20_000).optional(),
+      pinned: z.boolean().optional(),
+    }),
+  );
+  // Pinning or editing the system prompt doesn't move the chat in the list.
+  const touches = !!b.title || b.projectId !== undefined;
   const [row] = await db
     .update(schema.conversations)
-    .set({ ...(b.title ? { title: b.title } : {}), ...(b.projectId !== undefined ? { projectId: b.projectId } : {}), updatedAt: new Date() })
+    .set({
+      ...(b.title ? { title: b.title } : {}),
+      ...(b.projectId !== undefined ? { projectId: b.projectId } : {}),
+      ...(b.systemPrompt !== undefined ? { systemPrompt: b.systemPrompt } : {}),
+      ...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
+      ...(touches ? { updatedAt: new Date() } : {}),
+    })
     .where(eq(schema.conversations.id, idParam(c)))
     .returning();
   if (!row) throw new HttpError(404, 'not found');
   return c.json(row);
+});
+
+/**
+ * Import conversations from an export file: the app's own Markdown export or
+ * JSON ({ title, systemPrompt?, messages: [{ role, content }] }, a list of
+ * those, or a bare message list). Each becomes a new linear conversation.
+ */
+apiRoutes.post('/conversations/import', async (c) => {
+  const b = await body(c, z.object({ content: z.string().min(1).max(25_000_000), filename: z.string().max(255).optional(), projectId: zUuidOrNull }));
+  const { parseImport, ImportError } = await import('../chat/import.js');
+  let parsed;
+  try {
+    parsed = parseImport(b.content, b.filename ?? '');
+  } catch (e) {
+    if (e instanceof ImportError) throw new HttpError(422, e.message);
+    throw e;
+  }
+  if (b.projectId) {
+    const [p] = await db.select({ id: schema.projects.id }).from(schema.projects).where(eq(schema.projects.id, b.projectId));
+    if (!p) throw new HttpError(404, 'project not found');
+  }
+  const created: (typeof schema.conversations.$inferSelect)[] = [];
+  for (const conv of parsed) {
+    const convId = crypto.randomUUID();
+    let parentId: string | null = null;
+    const rows = conv.messages.map((m, i) => {
+      const id = crypto.randomUUID();
+      const row = { id, conversationId: convId, parentId, role: m.role, content: m.content, orderNum: i + 1 };
+      parentId = id;
+      return row;
+    });
+    // Conversation and its messages are written together (all or nothing).
+    const statements: { text: string; params: unknown[] }[] = [
+      {
+        text: 'INSERT INTO conversations (id, project_id, title, system_prompt) VALUES ($1, $2, $3, $4)',
+        params: [convId, b.projectId ?? null, conv.title, conv.systemPrompt],
+      },
+    ];
+    for (let i = 0; i < rows.length; i += 200) {
+      const chunk = rows.slice(i, i + 200);
+      const values: string[] = [];
+      const params: unknown[] = [];
+      for (const r of chunk) {
+        const k = params.length;
+        values.push(`($${k + 1}, $${k + 2}, $${k + 3}, $${k + 4}, $${k + 5}, $${k + 6})`);
+        params.push(r.id, r.conversationId, r.parentId, r.role, r.content, r.orderNum);
+      }
+      statements.push({ text: `INSERT INTO messages (id, conversation_id, parent_id, role, content, order_num) VALUES ${values.join(', ')}`, params });
+    }
+    await runInTransaction(statements);
+    const [row] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, convId));
+    created.push(row);
+  }
+  return c.json({ imported: created.length, messages: parsed.reduce((n, x) => n + x.messages.length, 0), conversations: created }, 201);
 });
 
 apiRoutes.delete('/conversations/:id', async (c) => {
@@ -282,6 +359,26 @@ apiRoutes.post('/conversations/:id/edit', async (c) => {
     abort,
     id,
   );
+});
+
+// ── prompt library ───────────────────────────────────────────────────────────
+const promptFields = z.object({ title: z.string().trim().min(1).max(200), content: z.string().min(1).max(100_000) });
+apiRoutes.get('/prompts', async (c) => c.json(await db.select().from(schema.prompts).orderBy(asc(schema.prompts.title))));
+apiRoutes.post('/prompts', async (c) => {
+  const b = await body(c, promptFields);
+  const [row] = await db.insert(schema.prompts).values(b).returning();
+  return c.json(row, 201);
+});
+apiRoutes.patch('/prompts/:id', async (c) => {
+  const b = await body(c, promptFields.partial());
+  const [row] = await db.update(schema.prompts).set({ ...b, updatedAt: new Date() }).where(eq(schema.prompts.id, idParam(c))).returning();
+  if (!row) throw new HttpError(404, 'not found');
+  return c.json(row);
+});
+apiRoutes.delete('/prompts/:id', async (c) => {
+  const [row] = await db.delete(schema.prompts).where(eq(schema.prompts.id, idParam(c))).returning({ id: schema.prompts.id });
+  if (!row) throw new HttpError(404, 'not found');
+  return c.json({ ok: true });
 });
 
 // ── projects ─────────────────────────────────────────────────────────────────
@@ -652,7 +749,7 @@ const ingest = async (c: Context) => {
       chunks: z.array(z.object({ sourceName: z.string().max(500).default('untitled'), content: z.string().min(1).max(100_000), chunkIndex: z.number().int().optional(), tokens: z.number().int().optional() })).max(5000).optional(),
       sourceName: z.string().max(500).optional(),
       text: z.string().max(20_000_000).optional(),
-      /** ingest a text file from the knowledge base's own file space */
+      /** ingest a text, PDF or Word file from the knowledge base's own file space */
       fileId: zUuidOrNull,
     }),
   );
@@ -661,10 +758,26 @@ const ingest = async (c: Context) => {
     if (!f) throw new HttpError(404, 'file not found');
     if ((f.projectId ?? null) !== (kb.projectId ?? null)) throw new HttpError(403, "file is not in this knowledge base's file space");
     const { getObject } = await import('../storage/storage.js');
-    const { body: bytes } = await getObject(f.key, 20_000_000);
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-    if (/\u0000/.test(text.slice(0, 4000))) throw new HttpError(422, 'only text files can be added (txt, md, csv, json, html, code…)');
-    b.text = text;
+    const { extractableKind, extractText, MAX_EXTRACT_INPUT_BYTES } = await import('../files/extract.js');
+    const kind = extractableKind(f.mime, f.name);
+    if (kind) {
+      // PDF / Word: index the document's text.
+      if (Number(f.size) > MAX_EXTRACT_INPUT_BYTES) throw new HttpError(413, `file is larger than ${Math.round(MAX_EXTRACT_INPUT_BYTES / 1_000_000)} MB`);
+      const { body: bytes } = await getObject(f.key, MAX_EXTRACT_INPUT_BYTES);
+      let r;
+      try {
+        r = await extractText(bytes, kind, 20_000_000);
+      } catch (e) {
+        throw new HttpError(422, `could not read ${f.name}: ${(e as Error).message}`);
+      }
+      if (!r.text) throw new HttpError(422, `no text found in ${f.name} (scanned or image-only document?)`);
+      b.text = r.text;
+    } else {
+      const { body: bytes } = await getObject(f.key, 20_000_000);
+      const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      if (/\u0000/.test(text.slice(0, 4000))) throw new HttpError(422, 'only text, PDF and Word (.docx) files can be added (txt, md, csv, json, html, code, pdf, docx…)');
+      b.text = text;
+    }
     b.sourceName = b.sourceName || (f.path ? `${f.path}/${f.name}` : f.name);
   }
   const chunks = b.chunks ?? (b.text ? chunkText(b.text).map((content, i) => ({ sourceName: b.sourceName ?? 'untitled', content, chunkIndex: i })) : []);
@@ -779,6 +892,8 @@ const mcpCreate = z.object({
   headersSecretId: zUuidOrNull,
   /** Token typed in the UI: saved encrypted in the Secrets Vault on the server and attached to this server. */
   token: z.string().max(10_000).optional(),
+  /** 'token' = static header token (default) | 'oauth' = OAuth 2.1 sign-in */
+  authType: z.enum(['token', 'oauth']).optional(),
   enabled: z.boolean().optional(),
 });
 
@@ -800,20 +915,32 @@ async function dropMcpToken(id: string | null | undefined): Promise<void> {
 async function mcpView(rows: (typeof schema.mcpServers.$inferSelect)[]) {
   const ids = rows.map((r) => r.headersSecretId).filter(Boolean) as string[];
   const found = ids.length ? new Set((await db.select({ id: schema.secrets.id }).from(schema.secrets).where(inArray(schema.secrets.id, ids))).map((r) => r.id)) : new Set<string>();
-  return rows.map((r) => ({ ...r, hasToken: !!r.headersSecretId && found.has(r.headersSecretId), tokenMissing: !!r.headersSecretId && !found.has(r.headersSecretId) }));
+  const oauthIds = rows.map((r) => r.oauthSecretId).filter(Boolean) as string[];
+  const oauthFound = oauthIds.length ? new Set((await db.select({ id: schema.secrets.id }).from(schema.secrets).where(inArray(schema.secrets.id, oauthIds))).map((r) => r.id)) : new Set<string>();
+  return rows.map((r) => ({
+    ...r,
+    hasToken: !!r.headersSecretId && found.has(r.headersSecretId),
+    tokenMissing: !!r.headersSecretId && !found.has(r.headersSecretId),
+    /** OAuth: signed in (tokens saved in the vault) */
+    oauthConnected: !!r.oauthSecretId && oauthFound.has(r.oauthSecretId),
+  }));
 }
 
 const createMcp = async (c: Context) => {
   const b = await body(c, mcpCreate);
   const token = b.token?.trim();
   const headersSecretId = token ? await saveMcpToken(b.name, b.url, token) : (b.headersSecretId ?? null);
-  const [row] = await db.insert(schema.mcpServers).values({ name: b.name, transport: b.transport, url: b.url, headersSecretId, enabled: b.enabled ?? true }).returning();
+  const [row] = await db
+    .insert(schema.mcpServers)
+    .values({ name: b.name, transport: b.transport, url: b.url, headersSecretId, authType: b.authType ?? 'token', enabled: b.enabled ?? true })
+    .returning();
   invalidateMcpToolCache();
   return c.json((await mcpView([row]))[0], 201);
 };
 const deleteMcp = async (c: Context) => {
   const [row] = await db.delete(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c))).returning();
   await dropMcpToken(row?.headersSecretId);
+  await dropOAuthSecret(row?.oauthSecretId);
   invalidateMcpToolCache();
   return c.json({ ok: true });
 };
@@ -833,15 +960,72 @@ apiRoutes.patch('/mcp/servers/:id', async (c) => {
     const token = rawToken.trim();
     await dropMcpToken(cur.headersSecretId);
     b.headersSecretId = token ? await saveMcpToken(b.name ?? cur.name, url, token) : null;
+    // Saving a token switches the server to header-token mode.
+    if (token && b.authType === undefined) b.authType = 'token';
   } else if (b.url && b.headersSecretId === undefined && new URL(cur.url).host !== new URL(b.url).host) {
     // A token is attached to the server's host: moving the server to another host drops it.
     await dropMcpToken(cur.headersSecretId);
     b.headersSecretId = null;
   }
-  const [row] = await db.update(schema.mcpServers).set(b).where(eq(schema.mcpServers.id, idParam(c))).returning();
+  // OAuth tokens are issued for one resource (the server URL): a new URL needs a new sign-in.
+  const urlChanged = !!b.url && b.url !== cur.url;
+  if (urlChanged && cur.oauthSecretId) await dropOAuthSecret(cur.oauthSecretId);
+  const [row] = await db
+    .update(schema.mcpServers)
+    .set({ ...b, ...(urlChanged && cur.oauthSecretId ? { oauthSecretId: null } : {}) })
+    .where(eq(schema.mcpServers.id, idParam(c)))
+    .returning();
   invalidateMcpToolCache();
   return c.json((await mcpView([row]))[0]);
 });
+/**
+ * Start an OAuth 2.1 sign-in for a remote MCP server (owner session only).
+ * Body: { redirectUri?, returnTo?, clientId?, clientSecret? }. redirectUri is
+ * this API's /api/mcp/oauth/callback as the browser reaches it; returnTo is the
+ * web app's origin (must be the request's Origin). Answers { authorizationUrl }
+ * for the browser to open.
+ */
+apiRoutes.post('/mcp/servers/:id/oauth/start', async (c) => {
+  if (c.get('authVia' as never) !== 'session') throw new HttpError(403, 'only available from the web UI');
+  const b = await body(
+    c,
+    z.object({
+      redirectUri: z.string().url().max(2000).optional(),
+      returnTo: z.string().url().max(2000).optional(),
+      clientId: z.string().trim().min(1).max(500).optional(),
+      clientSecret: z.string().max(2000).optional(),
+    }),
+  );
+  const [server] = await db.select().from(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c)));
+  if (!server) throw new HttpError(404, 'not found');
+  const reqUrl = new URL(c.req.url);
+  const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim() || reqUrl.protocol.replace(':', '');
+  const host = c.req.header('x-forwarded-host')?.split(',')[0]?.trim() || c.req.header('host') || reqUrl.host;
+  const redirectUri = b.redirectUri ?? `${proto}://${host}${CALLBACK_PATH}`;
+  const ru = new URL(redirectUri);
+  if (!/^https?:$/.test(ru.protocol) || !ru.pathname.endsWith(CALLBACK_PATH) || ru.search || ru.hash) throw new HttpError(400, `redirectUri must be this server's ${CALLBACK_PATH}`);
+  const origin = c.req.header('origin');
+  const returnTo = b.returnTo ? new URL(b.returnTo).origin : (origin ?? ru.origin);
+  if (b.returnTo && returnTo !== origin) throw new HttpError(400, 'returnTo must be the origin of the web app making the request');
+  try {
+    const r = await startOAuth(server, { redirectUri: ru.toString(), returnTo, clientId: b.clientId, clientSecret: b.clientSecret || undefined });
+    if (server.authType !== 'oauth') await db.update(schema.mcpServers).set({ authType: 'oauth' }).where(eq(schema.mcpServers.id, server.id));
+    return c.json({ ...r, redirectUri: ru.toString() });
+  } catch (e) {
+    throw new HttpError(502, (e as Error).message);
+  }
+});
+
+/** Sign out of an OAuth MCP server: forget its client and tokens. */
+apiRoutes.delete('/mcp/servers/:id/oauth', async (c) => {
+  const [server] = await db.select().from(schema.mcpServers).where(eq(schema.mcpServers.id, idParam(c)));
+  if (!server) throw new HttpError(404, 'not found');
+  await dropOAuthSecret(server.oauthSecretId);
+  const [row] = await db.update(schema.mcpServers).set({ oauthSecretId: null }).where(eq(schema.mcpServers.id, server.id)).returning();
+  invalidateMcpToolCache();
+  return c.json((await mcpView([row]))[0]);
+});
+
 apiRoutes.get('/mcp/servers/:id/tools', async (c) => {
   const server = await getMcpServer(idParam(c));
   if (!server) throw new HttpError(404, 'not found');

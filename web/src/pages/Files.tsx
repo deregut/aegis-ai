@@ -9,7 +9,7 @@ interface V { id: string; version: number; operation: string; size: number; crea
 interface Folder { id: string; name: string; path: string; parentId: string | null }
 
 const fmtSize = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
-const row: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 4px', borderTop: '1px solid #1f2937', fontSize: 14, color: '#d1d5db' };
+const row: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 4px', borderTop: '1px solid var(--border)', fontSize: 14, color: 'var(--text-2b)' };
 
 export default function FilesPage() {
   const [search, setSearch] = useSearchParams();
@@ -147,22 +147,22 @@ export default function FilesPage() {
         </label>
       </div>
 
-      <div style={{ fontSize: 14, color: '#9ca3af', marginBottom: 8 }}>
-        <span style={{ cursor: 'pointer', color: cwd ? '#a5b4fc' : '#e5e7eb' }} onClick={() => setCwd('')}>{spaceName}</span>
+      <div style={{ fontSize: 14, color: 'var(--muted)', marginBottom: 8 }}>
+        <span style={{ cursor: 'pointer', color: cwd ? 'var(--accent-text)' : 'var(--text)' }} onClick={() => setCwd('')}>{spaceName}</span>
         {crumbs.map((c, i) => (
           <span key={i}>
             {' / '}
-            <span style={{ cursor: 'pointer', color: i < crumbs.length - 1 ? '#a5b4fc' : '#e5e7eb' }} onClick={() => setCwd(crumbs.slice(0, i + 1).join('/'))}>{c}</span>
+            <span style={{ cursor: 'pointer', color: i < crumbs.length - 1 ? 'var(--accent-text)' : 'var(--text)' }} onClick={() => setCwd(crumbs.slice(0, i + 1).join('/'))}>{c}</span>
           </span>
         ))}
       </div>
-      {err && <div style={{ color: '#f87171', marginBottom: 8, fontSize: 13 }}>{err}</div>}
+      {err && <div style={{ color: 'var(--danger)', marginBottom: 8, fontSize: 13 }}>{err}</div>}
       {preview && <FilePreview file={preview} onClose={() => setPreview(null)} onDownload={() => download(preview)} />}
 
       {versions && (
         <Card title={`Versions of ${versions.file.name}`} actions={<Button variant="ghost" onClick={() => setVersions(null)}>Close</Button>}>
           {versions.list.map((v) => (
-            <div key={v.id} style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: '#cbd5e1', marginBottom: 6 }}>
+            <div key={v.id} style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: 'var(--text-2)', marginBottom: 6 }}>
               <span style={{ width: 60 }}>v{v.version}</span>
               <span style={{ width: 90 }}>{v.operation}</span>
               <span style={{ width: 90 }}>{fmtSize(v.size)}</span>
@@ -177,9 +177,9 @@ export default function FilesPage() {
       {!subfolders.length && !here.length ? (
         <Empty>{cwd ? 'This folder is empty.' : `No files in ${spaceName} yet.`} Upload files here, or ask the assistant in a {space ? 'chat in this project' : 'chat without a project'} to write one.</Empty>
       ) : (
-        <div style={{ border: '1px solid #1f2937', borderRadius: 12, background: '#111827', padding: '4px 12px' }}>
+        <div style={{ border: '1px solid var(--border)', borderRadius: 12, background: 'var(--panel)', padding: '4px 12px' }}>
           {cwd && (
-            <div style={{ ...row, borderTop: 0, cursor: 'pointer', color: '#a5b4fc' }} onClick={() => setCwd(cwd.includes('/') ? cwd.slice(0, cwd.lastIndexOf('/')) : '')}>↑ ..</div>
+            <div style={{ ...row, borderTop: 0, cursor: 'pointer', color: 'var(--accent-text)' }} onClick={() => setCwd(cwd.includes('/') ? cwd.slice(0, cwd.lastIndexOf('/')) : '')}>↑ ..</div>
           )}
           {subfolders.map((name, i) => (
             <div key={`d-${name}`} style={{ ...row, borderTop: i === 0 && !cwd ? 0 : row.borderTop }}>
@@ -191,9 +191,9 @@ export default function FilesPage() {
           ))}
           {here.map((f, i) => (
             <div key={f.id} style={{ ...row, flexWrap: 'wrap', borderTop: i === 0 && !subfolders.length && !cwd ? 0 : row.borderTop }}>
-              <span onClick={() => setPreview(f)} title="Preview" style={{ flex: '1 1 200px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer', color: '#e5e7eb' }}>📄 {f.name}</span>
-              <span style={{ fontSize: 12, color: '#6b7280', width: 80, textAlign: 'right' }}>{fmtSize(f.size)}</span>
-              <span style={{ fontSize: 12, color: '#6b7280', width: 36 }}>v{f.version}</span>
+              <span onClick={() => setPreview(f)} title="Preview" style={{ flex: '1 1 200px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer', color: 'var(--text)' }}>📄 {f.name}</span>
+              <span style={{ fontSize: 12, color: 'var(--faint)', width: 80, textAlign: 'right' }}>{fmtSize(f.size)}</span>
+              <span style={{ fontSize: 12, color: 'var(--faint)', width: 36 }}>v{f.version}</span>
               <Button variant="ghost" onClick={() => setPreview(f)}>Preview</Button>
               <Button variant="ghost" onClick={() => download(f)}>Download</Button>
               <Button variant="ghost" onClick={() => showVersions(f)}>Versions</Button>

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- PDF and Word (.docx) text extraction (pure JS on every target: unpdf, fflate): chat attachments are inlined as text, `file_read` returns the text, knowledge bases can index them (from Files or straight from your computer).
+- Per-chat system prompt (Options → applied after project/agent instructions) and pinned chats (listed first).
+- Light theme: Settings → Appearance (light / dark / system), stored in the browser; all colors are CSS variables.
+- Import chats from the Markdown export or JSON; prompt library in the composer (save, edit, delete, insert).
+- MCP OAuth 2.1 for remote servers: protected-resource / authorization-server discovery, dynamic client registration (or a client id you enter), PKCE with a callback route, token refresh; tokens are kept encrypted in the Secrets Vault. Header tokens work as before.
+
 ## 1.2.0 — usability pass
 
 - Chat attachments: attach, paste or drop images and files; images go to the model as image input (all three API formats), text files are inlined, other files are referenced for file_read. Attachments live in the chat's own file space.

@@ -36,6 +36,7 @@ export const BACKUP_TABLES = [
   'schedules',
   'usage_events',
   'spend_caps',
+  'prompts',
 ] as const;
 
 const BACKUP_VERSION = 2;

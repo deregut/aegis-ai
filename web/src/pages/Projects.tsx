@@ -71,7 +71,7 @@ export default function ProjectsPage() {
                 </Select>
               </label>
             </div>
-            {err && <div style={{ color: '#f87171', fontSize: 13 }}>{err}</div>}
+            {err && <div style={{ color: 'var(--danger)', fontSize: 13 }}>{err}</div>}
             <div style={{ display: 'flex', gap: 8 }}>
               <Button onClick={save} disabled={!form.name.trim()}>Save</Button>
               <Button variant="ghost" onClick={() => setEditing(null)}>Cancel</Button>
@@ -103,8 +103,8 @@ export default function ProjectsPage() {
             </>
           }
         >
-          <div style={{ fontSize: 13, color: '#9ca3af', whiteSpace: 'pre-wrap', maxHeight: 72, overflow: 'hidden' }}>{p.instructions || 'No instructions.'}</div>
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>
+          <div style={{ fontSize: 13, color: 'var(--muted)', whiteSpace: 'pre-wrap', maxHeight: 72, overflow: 'hidden' }}>{p.instructions || 'No instructions.'}</div>
+          <div style={{ fontSize: 12, color: 'var(--faint)', marginTop: 6 }}>
             {p.conversationCount ?? 0} chats · {p.fileCount ?? 0} files · {p.kbCount ?? 0} knowledge bases · {MODES[p.permissionMode]?.split(' —')[0] ?? p.permissionMode} · {p.defaultModel || 'global default model'}
           </div>
         </Card>
@@ -113,4 +113,4 @@ export default function ProjectsPage() {
   );
 }
 
-const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: '#9ca3af' };
+const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: 'var(--muted)' };

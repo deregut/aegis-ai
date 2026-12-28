@@ -92,6 +92,10 @@ export const conversations = pgTable('conversations', {
   title: text('title').notNull().default('New chat'),
   summary: text('summary'),
   compressedBefore: integer('compressed_before').notNull().default(0),
+  /** this conversation's own system prompt, applied after project/agent instructions */
+  systemPrompt: text('system_prompt').notNull().default(''),
+  /** pinned conversations are listed first */
+  pinned: boolean('pinned').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -237,8 +241,38 @@ export const mcpServers = pgTable('mcp_servers', {
   transport: text('transport').notNull().default('http'), // http | sse
   url: text('url').notNull(),
   headersSecretId: uuid('headers_secret_id'),
+  /** 'token' = static header token (headersSecretId) | 'oauth' = OAuth 2.1 (tokens in oauthSecretId) */
+  authType: text('auth_type').notNull().default('token'),
+  /** vault secret (kind 'mcp-oauth') holding the OAuth client and tokens as encrypted JSON */
+  oauthSecretId: uuid('oauth_secret_id'),
   enabled: boolean('enabled').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** OAuth authorization requests in flight (state → PKCE verifier etc., encrypted); single use, short-lived. */
+export const mcpOauthStates = pgTable(
+  'mcp_oauth_states',
+  {
+    state: text('state').primaryKey(),
+    serverId: uuid('server_id')
+      .notNull()
+      .references(() => mcpServers.id, { onDelete: 'cascade' }),
+    ciphertext: text('ciphertext').notNull(),
+    iv: text('iv').notNull(),
+    authTag: text('auth_tag').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index('idx_mcp_oauth_states_exp').on(t.expiresAt)],
+);
+
+// ── prompt library ────────────────────────────────────────────────────────────
+export const prompts = pgTable('prompts', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  title: text('title').notNull(),
+  content: text('content').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 // ── console: agents ──────────────────────────────────────────────────────────

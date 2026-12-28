@@ -56,9 +56,9 @@ export default function RunLimits({ models }: { models: string[] }) {
   const ctxModels = [...new Set([...models, ...Object.keys(ctx)])];
   return (
     <Card title="Run limits" actions={<Button onClick={save}>Save</Button>}>
-      <div style={{ display: 'grid', gap: 14, maxWidth: 720, fontSize: 13, color: '#9ca3af' }}>
+      <div style={{ display: 'grid', gap: 14, maxWidth: 720, fontSize: 13, color: 'var(--muted)' }}>
         <div>
-          <div style={{ color: '#e5e7eb', marginBottom: 4 }}>Max tool steps per message</div>
+          <div style={{ color: 'var(--text)', marginBottom: 4 }}>Max tool steps per message</div>
           How many tool calls the assistant may chain in one answer before it stops. Empty = built-in value.
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10, marginTop: 8 }}>
             {MODES.map(([k, label, def]) => (
@@ -70,18 +70,18 @@ export default function RunLimits({ models }: { models: string[] }) {
           </div>
         </div>
         <label style={lbl}>
-          <span style={{ color: '#e5e7eb' }}>Max output tokens per reply</span>
+          <span style={{ color: 'var(--text)' }}>Max output tokens per reply</span>
           Default length cap sent to the model. An agent's own setting wins. Empty = model default.
           <Input inputMode="numeric" placeholder="model default" value={maxOut} onChange={(e) => setMaxOut(e.target.value.replace(/\D/g, ''))} style={{ maxWidth: 240 }} />
         </label>
         <div>
-          <div style={{ color: '#e5e7eb', marginBottom: 4 }}>Context window per model (tokens)</div>
+          <div style={{ color: 'var(--text)', marginBottom: 4 }}>Context window per model (tokens)</div>
           How much history is sent before older messages are summarised. Set it to what your endpoint actually allows. Empty = 128,000 or the known size for that model.
           {ctxModels.length ? (
             <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
               {ctxModels.map((m) => (
                 <div key={m} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  <span style={{ flex: 1, minWidth: 0, color: '#cbd5e1', overflow: 'hidden', textOverflow: 'ellipsis' }}>{m}</span>
+                  <span style={{ flex: 1, minWidth: 0, color: 'var(--text-2)', overflow: 'hidden', textOverflow: 'ellipsis' }}>{m}</span>
                   <Input inputMode="numeric" placeholder="auto" value={ctx[m] ?? ''} onChange={(e) => setCtx({ ...ctx, [m]: e.target.value.replace(/\D/g, '') })} style={{ width: 160 }} />
                 </div>
               ))}
@@ -90,7 +90,7 @@ export default function RunLimits({ models }: { models: string[] }) {
             <div style={{ marginTop: 6 }}>Add a chat provider first.</div>
           )}
         </div>
-        {msg && <div style={{ color: msg.startsWith('Saved') ? '#34d399' : '#f87171' }}>{msg}</div>}
+        {msg && <div style={{ color: msg.startsWith('Saved') ? 'var(--ok-2)' : 'var(--danger)' }}>{msg}</div>}
       </div>
     </Card>
   );

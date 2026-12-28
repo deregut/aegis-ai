@@ -12,6 +12,7 @@ import { minMode, normalizeMode, type PermissionMode } from '../permissions/gate
 import { assertWithinBudget, recordUsage, estimateCostOrNull } from '../usage/usage.js';
 import { embedTexts } from '../llm/embeddings.js';
 import { logger } from '../lib/logger.js';
+import { extractableKind, extractText, MAX_EXTRACT_INPUT_BYTES } from '../files/extract.js';
 
 /**
  * Tool-loop step ceiling per permission mode: a safety net against runaway
@@ -133,6 +134,8 @@ export interface Attachment {
   path: string;
 }
 
+/** Characters of extracted PDF/Word text inlined per attachment. */
+const ATTACHMENT_TEXT_CHARS = 200_000;
 const IMAGE_MIME = /^image\/(png|jpe?g|gif|webp)$/i;
 const TEXTISH = (a: Attachment) =>
   /^text\//i.test(a.mime) || /json|xml|javascript|yaml|csv|markdown/i.test(a.mime) || /\.(md|txt|csv|tsv|json|ya?ml|xml|html?|js|ts|tsx|jsx|py|go|rs|java|c|cpp|h|cs|rb|php|sh|sql|log|toml|ini)$/i.test(a.name);
@@ -164,6 +167,15 @@ async function hydrateAttachments(rows: ChainRow[], chain: LlmMessage[]): Promis
           for (let k = 0; k < body.length; k += 0x8000) bin += String.fromCharCode(...body.subarray(k, k + 0x8000));
           (msg.images ??= []).push({ mime: a.mime.toLowerCase().replace('jpg', 'jpeg'), data: btoa(bin) });
           notes.push(`[Attached image: ${where}]`);
+        } else if (extractableKind(a.mime, a.name) && a.size <= MAX_EXTRACT_INPUT_BYTES) {
+          // PDF / Word: inline the extracted text like a text file.
+          const { body } = await getObject(await keyOf(a.fileId), MAX_EXTRACT_INPUT_BYTES);
+          const r = await extractText(body, extractableKind(a.mime, a.name)!, ATTACHMENT_TEXT_CHARS);
+          notes.push(
+            r.text
+              ? `[Attached file: ${where} (text extracted from ${r.kind.toUpperCase()}${r.pages ? `, ${r.pages} pages` : ''})]\n\`\`\`\n${r.text}${r.truncated ? '\n…(truncated, use file_read for the rest)' : ''}\n\`\`\``
+              : `[Attached file: ${where} (${a.mime}) — no text could be extracted (scanned or image-only document?)]`,
+          );
         } else if (TEXTISH(a)) {
           const { body, truncated } = await getObject(await keyOf(a.fileId), 200_000);
           const text = new TextDecoder().decode(body);
@@ -452,6 +464,8 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
   const systemParts: string[] = [];
   if (project?.instructions) systemParts.push(project.instructions);
   if (agent?.instructions) systemParts.push(`You are the agent "${agent.name}".\n${agent.instructions}`);
+  // This conversation's own system prompt, on top of project and agent instructions.
+  if (conv.systemPrompt?.trim()) systemParts.push(conv.systemPrompt.trim());
   systemParts.push(`Current time: ${new Date().toISOString()}. Permission mode: ${mode}.`);
   try {
     const idx = await skillIndex({ agentId: agent?.id ?? null, model: runtime.model });

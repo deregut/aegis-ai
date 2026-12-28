@@ -5,6 +5,7 @@ import { registerTool } from './registry.js';
 import { getObject, presignGet } from '../storage/storage.js';
 import { displayPath, findFile, normalizeFolderPath, softDeleteFile, splitFilePath, writeTextFile } from '../files/service.js';
 import { escapeLike } from '../lib/sqlutil.js';
+import { extractableKind, extractText, MAX_EXTRACT_INPUT_BYTES } from '../files/extract.js';
 
 /** The file space a chat may touch: its own project's files, or the General space outside projects. */
 const spaceOf = (projectId: string | null | undefined) => (projectId ? eq(files.projectId, projectId) : isNull(files.projectId));
@@ -41,7 +42,7 @@ registerTool({
 
 registerTool({
   name: 'file_read',
-  description: 'Read a file from the project file space by path (e.g. "notes/plan.md"). Text files return their content; binary files return a short-lived download URL.',
+  description: 'Read a file from the project file space by path (e.g. "notes/plan.md"). Text files return their content, PDF and Word (.docx) files their extracted text; other binary files return a short-lived download URL.',
   schema: {
     type: 'object',
     properties: {
@@ -56,11 +57,28 @@ registerTool({
     const { path, name } = splitFilePath(String(input.path ?? input.name ?? ''));
     const row = await findFile(ctx.projectId ?? null, path, name);
     if (!row) return { ok: false, content: `File not found: ${input.path ?? input.name}`, isError: true };
+    const max = Math.min(Math.max(Number(input.maxChars) || 50_000, 100), MAX_READ);
+    const kind = extractableKind(row.mime, row.name);
+    if (kind && row.size <= MAX_EXTRACT_INPUT_BYTES) {
+      // PDF / Word: return the document's text.
+      try {
+        const { body } = await getObject(row.key, MAX_EXTRACT_INPUT_BYTES);
+        const r = await extractText(body, kind, max);
+        if (r.text) {
+          const head = `[Text extracted from ${kind.toUpperCase()} "${displayPath(row)}"${r.pages ? `, ${r.pages} pages` : ''}]\n`;
+          return { ok: true, content: head + r.text + (r.truncated ? '\n...[truncated]' : ''), data: { path: displayPath(row), version: row.version, extracted: kind } };
+        }
+      } catch (e) {
+        const url = await presignGet(row.key, row.name);
+        return { ok: true, content: `Could not extract text from "${displayPath(row)}": ${(e as Error).message}. Download URL (15 min): ${url}`, data: { url } };
+      }
+      const url = await presignGet(row.key, row.name);
+      return { ok: true, content: `No text found in "${displayPath(row)}" (scanned or image-only document?). Download URL (15 min): ${url}`, data: { url } };
+    }
     if (!isTextual(row.mime, row.name)) {
       const url = await presignGet(row.key, row.name);
       return { ok: true, content: `Binary file "${displayPath(row)}" (${row.size}b, ${row.mime}). Download URL (15 min): ${url}`, data: { url } };
     }
-    const max = Math.min(Math.max(Number(input.maxChars) || 50_000, 100), MAX_READ);
     const { body, truncated } = await getObject(row.key, max * 4);
     const text = new TextDecoder().decode(body);
     const out = text.slice(0, max);

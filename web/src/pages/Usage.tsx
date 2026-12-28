@@ -37,29 +37,29 @@ export default function UsagePage() {
         <Stat label="this month (USD)" value={usage ? usd(usage.month) : '—'} />
         <Stat label="last 30 days (USD)" value={usage ? usd(usage.total?.cost_usd) : '—'} />
       </div>
-      {usage?.warnings?.map((w: string) => <div key={w} style={{ color: usage.overCap ? '#f87171' : '#fbbf24', marginBottom: 8 }}>{w}</div>)}
+      {usage?.warnings?.map((w: string) => <div key={w} style={{ color: usage.overCap ? 'var(--danger)' : 'var(--warn)', marginBottom: 8 }}>{w}</div>)}
       <Card title="Spend caps (generation stops when reached)">
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <Input placeholder={t('usage.dailyCap')} value={caps.daily} onChange={(e) => setCaps({ ...caps, daily: e.target.value })} style={{ width: 130 }} />
           <Input placeholder={t('usage.monthlyCap')} value={caps.monthly} onChange={(e) => setCaps({ ...caps, monthly: e.target.value })} style={{ width: 130 }} />
           <Input placeholder={t('usage.warningPct')} value={caps.warningPct} onChange={(e) => setCaps({ ...caps, warningPct: e.target.value })} style={{ width: 90 }} />
           <Button onClick={saveCaps}>{t('common.save')}</Button>
-          {msg && <span style={{ fontSize: 13, color: '#9ca3af' }}>{msg}</span>}
+          {msg && <span style={{ fontSize: 13, color: 'var(--muted)' }}>{msg}</span>}
         </div>
       </Card>
       <ModelPrices />
       <Card title="By model (30 days)">
         {(usage?.byModel ?? []).map((r: any) => (
-          <div key={r.model ?? 'unknown'} style={{ display: 'flex', fontSize: 13, color: '#cbd5e1', padding: '3px 0' }}>
+          <div key={r.model ?? 'unknown'} style={{ display: 'flex', fontSize: 13, color: 'var(--text-2)', padding: '3px 0' }}>
             <span style={{ flex: 1 }}>{r.model ?? '—'}</span>
-            <span style={{ width: 160, color: '#9ca3af' }}>{Number(r.prompt_tokens ?? 0).toLocaleString()} in / {Number(r.completion_tokens ?? 0).toLocaleString()} out</span>
+            <span style={{ width: 160, color: 'var(--muted)' }}>{Number(r.prompt_tokens ?? 0).toLocaleString()} in / {Number(r.completion_tokens ?? 0).toLocaleString()} out</span>
             <span style={{ width: 100, textAlign: 'right' }}>{usd(r.cost_usd)}</span>
           </div>
         ))}
       </Card>
       <Card title="By day">
         {(usage?.byDay ?? []).map((r: any) => (
-          <div key={r.day} style={{ display: 'flex', fontSize: 13, color: '#cbd5e1', padding: '3px 0' }}>
+          <div key={r.day} style={{ display: 'flex', fontSize: 13, color: 'var(--text-2)', padding: '3px 0' }}>
             <span style={{ flex: 1 }}>{r.day}</span>
             <span style={{ width: 100, textAlign: 'right' }}>{usd(r.cost_usd)}</span>
           </div>
@@ -117,20 +117,20 @@ function ModelPrices() {
 
   return (
     <Card title="Model prices (USD per 1M tokens)">
-      <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 8 }}>Used to estimate the cost shown under each reply. Leave both empty for no price; the reply then shows tokens only.</div>
-      {!rows.length && <div style={{ fontSize: 13, color: '#6b7280' }}>No chat models enabled yet. Add them under Settings.</div>}
+      <div style={{ fontSize: 12, color: 'var(--faint)', marginBottom: 8 }}>Used to estimate the cost shown under each reply. Leave both empty for no price; the reply then shows tokens only.</div>
+      {!rows.length && <div style={{ fontSize: 13, color: 'var(--faint)' }}>No chat models enabled yet. Add them under Settings.</div>}
       {rows.map((r) => (
         <div key={r.model} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '3px 0', flexWrap: 'wrap' }}>
-          <span style={{ flex: 1, minWidth: 160, fontSize: 13, color: '#cbd5e1', overflowWrap: 'anywhere' }}>{r.model}</span>
+          <span style={{ flex: 1, minWidth: 160, fontSize: 13, color: 'var(--text-2)', overflowWrap: 'anywhere' }}>{r.model}</span>
           <Input placeholder="input" value={draft[r.model]?.in ?? ''} onChange={(e) => setDraft({ ...draft, [r.model]: { ...(draft[r.model] ?? { in: '', out: '' }), in: e.target.value } })} style={{ width: 100 }} />
           <Input placeholder="output" value={draft[r.model]?.out ?? ''} onChange={(e) => setDraft({ ...draft, [r.model]: { ...(draft[r.model] ?? { in: '', out: '' }), out: e.target.value } })} style={{ width: 100 }} />
-          <span style={{ width: 70, fontSize: 12, color: '#6b7280' }}>{r.source === 'owner' ? 'yours' : r.source === 'default' ? 'built-in' : 'not set'}</span>
+          <span style={{ width: 70, fontSize: 12, color: 'var(--faint)' }}>{r.source === 'owner' ? 'yours' : r.source === 'default' ? 'built-in' : 'not set'}</span>
         </div>
       ))}
       {!!rows.length && (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
           <Button onClick={save}>Save prices</Button>
-          {msg && <span style={{ fontSize: 13, color: '#9ca3af' }}>{msg}</span>}
+          {msg && <span style={{ fontSize: 13, color: 'var(--muted)' }}>{msg}</span>}
         </div>
       )}
     </Card>

@@ -251,6 +251,266 @@ run('integration (real Postgres)', () => {
     }
   });
 
+  it('conversations: per-chat system prompt reaches the model after project instructions; pinned chats list first', async () => {
+    const proj = await (await api('/projects', { method: 'POST', body: JSON.stringify({ name: 'SP', instructions: 'PROJECT-INSTRUCTIONS' }) })).json();
+    const older = await (await api('/conversations', { method: 'POST', body: JSON.stringify({ projectId: proj.id, title: 'older' }) })).json();
+    await new Promise((r) => setTimeout(r, 20));
+    const newer = await (await api('/conversations', { method: 'POST', body: JSON.stringify({ projectId: proj.id, title: 'newer' }) })).json();
+    let list = await (await api(`/conversations?projectId=${proj.id}`)).json();
+    expect(list.map((c: any) => c.title)).toEqual(['newer', 'older']);
+    const pinned = await (await api(`/conversations/${older.id}`, { method: 'PATCH', body: JSON.stringify({ pinned: true, systemPrompt: 'CHAT-PROMPT: answer in French' }) })).json();
+    expect(pinned.pinned).toBe(true);
+    expect(pinned.systemPrompt).toBe('CHAT-PROMPT: answer in French');
+    expect(new Date(pinned.updatedAt).getTime()).toBe(new Date(older.updatedAt).getTime()); // pinning doesn't reorder by time
+    list = await (await api(`/conversations?projectId=${proj.id}`)).json();
+    expect(list.map((c: any) => c.title)).toEqual(['older', 'newer']);
+    expect((await api(`/conversations/${older.id}`, { method: 'PATCH', body: JSON.stringify({ systemPrompt: 'x'.repeat(20_001) }) })).status).toBe(400);
+    void newer;
+
+    const realFetch = globalThis.fetch;
+    let system = '';
+    globalThis.fetch = (async (url: any, init: any) => {
+      if (!String(url).startsWith('https://llm.test')) return realFetch(url, init);
+      const body = JSON.parse(init.body);
+      system = body.messages.find((x: any) => x.role === 'system')?.content ?? '';
+      const enc = new TextEncoder();
+      return new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\ndata: [DONE]\n\n`)); c.close(); } }), { headers: { 'content-type': 'text/event-stream' } });
+    }) as any;
+    try {
+      const { runTurn } = await import('./chat/engine.js');
+      for await (const ev of runTurn({ conversationId: older.id, content: 'hi', mode: 'smart' })) void ev;
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(system).toContain('PROJECT-INSTRUCTIONS');
+    expect(system).toContain('CHAT-PROMPT: answer in French');
+    expect(system.indexOf('PROJECT-INSTRUCTIONS')).toBeLessThan(system.indexOf('CHAT-PROMPT'));
+  });
+
+  it('conversations: import the Markdown export and JSON as new linear chats', async () => {
+    const md = ['# Imported MD', '', '## user', '', 'first question', '', '## assistant', '', 'first answer', '', '## user', '', 'second'].join('\n');
+    const r = await api('/conversations/import', { method: 'POST', body: JSON.stringify({ content: md, filename: 'chat.md' }) });
+    expect(r.status).toBe(201);
+    const out = await r.json();
+    expect(out.imported).toBe(1);
+    const conv = out.conversations[0];
+    expect(conv.title).toBe('Imported MD');
+    const msgs = await (await api(`/conversations/${conv.id}/messages`)).json();
+    expect(msgs.map((m: any) => [m.role, m.content])).toEqual([['user', 'first question'], ['assistant', 'first answer'], ['user', 'second']]);
+    // linear: each message's parent is the one before; the newest leaf's branch is the whole chat
+    expect(msgs[0].parentId).toBeNull();
+    expect(msgs[1].parentId).toBe(msgs[0].id);
+    const branch = await (await api(`/conversations/${conv.id}/messages?leaf=${msgs[2].id}`)).json();
+    expect(branch).toHaveLength(3);
+
+    // round trip: the app's own export imports back
+    const exported = await (await api(`/conversations/${conv.id}/export`)).text();
+    const again = await (await api('/conversations/import', { method: 'POST', body: JSON.stringify({ content: exported, filename: 'x.md' }) })).json();
+    expect((await (await api(`/conversations/${again.conversations[0].id}/messages`)).json()).map((m: any) => m.content)).toEqual(['first question', 'first answer', 'second']);
+
+    const json = JSON.stringify([{ title: 'J1', systemPrompt: 'be terse', messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }] }, { title: 'J2', messages: [{ role: 'user', content: 'c' }] }]);
+    const j = await (await api('/conversations/import', { method: 'POST', body: JSON.stringify({ content: json, filename: 'all.json' }) })).json();
+    expect(j.conversations.map((c: any) => [c.title, c.systemPrompt])).toEqual([['J1', 'be terse'], ['J2', '']]);
+    expect((await api('/conversations/import', { method: 'POST', body: JSON.stringify({ content: '{"foo":1}' }) })).status).toBe(422);
+  });
+
+  it('prompt library: create, list, edit, delete', async () => {
+    const a = await (await api('/prompts', { method: 'POST', body: JSON.stringify({ title: 'Summarize', content: 'Summarize this:' }) })).json();
+    await api('/prompts', { method: 'POST', body: JSON.stringify({ title: 'Ask', content: 'Ask me questions first.' }) });
+    expect((await api('/prompts', { method: 'POST', body: JSON.stringify({ title: ' ', content: 'x' }) })).status).toBe(400);
+    expect((await (await api('/prompts')).json()).map((p: any) => p.title)).toEqual(['Ask', 'Summarize']);
+    const ed = await (await api(`/prompts/${a.id}`, { method: 'PATCH', body: JSON.stringify({ content: 'Summarize in 3 bullets:' }) })).json();
+    expect(ed.content).toBe('Summarize in 3 bullets:');
+    expect(ed.title).toBe('Summarize');
+    expect((await api(`/prompts/${a.id}`, { method: 'DELETE' })).status).toBe(200);
+    expect((await api(`/prompts/${a.id}`, { method: 'DELETE' })).status).toBe(404);
+    expect((await (await api('/prompts')).json()).map((p: any) => p.title)).toEqual(['Ask']);
+  });
+
+  it('PDF and Word files: knowledge-base ingest, file_read and chat attachments use their text', async () => {
+    const { makePdf, makeDocx } = await import('./files/test-fixtures.js');
+    objects.set('files/x1/report.pdf', { body: makePdf(['Quarterly zebra report', 'Page two text']), type: 'application/pdf' });
+    objects.set('files/x2/memo.docx', { body: makeDocx('<w:p><w:r><w:t>Memo about giraffes</w:t></w:r></w:p>'), type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+    const pdf = await (await api('/files/complete', { method: 'POST', body: JSON.stringify({ key: 'files/x1/report.pdf', filename: 'report.pdf', mime: 'application/pdf' }) })).json();
+    const docx = await (await api('/files/complete', { method: 'POST', body: JSON.stringify({ key: 'files/x2/memo.docx', filename: 'memo.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }) })).json();
+
+    const kb = await (await api('/kb', { method: 'POST', body: JSON.stringify({ name: 'Docs' }) })).json();
+    for (const f of [pdf, docx]) {
+      const r = await api(`/kb/${kb.id}/ingest`, { method: 'POST', body: JSON.stringify({ fileId: f.id }) });
+      expect(r.status).toBe(201);
+      expect((await r.json()).ingested).toBeGreaterThan(0);
+    }
+    const { hybridSearch } = await import('./tools/kb.js');
+    expect((await hybridSearch({ kbId: kb.id, query: 'zebra', topK: 3 }))[0]?.content).toContain('zebra');
+    expect((await hybridSearch({ kbId: kb.id, query: 'giraffes', topK: 3 }))[0]?.sourceName).toBe('memo.docx');
+
+    const { executeTool } = await import('./tools/registry.js');
+    const read = await executeTool('file_read', { path: 'report.pdf' }, { projectId: null }, 'smart');
+    expect(read.ok).toBe(true);
+    expect(read.content).toContain('Quarterly zebra report');
+    expect(read.content).toContain('Page two text');
+    const readDoc = await executeTool('file_read', { path: 'memo.docx' }, { projectId: null }, 'smart');
+    expect(readDoc.content).toContain('Memo about giraffes');
+
+    const realFetch = globalThis.fetch;
+    let userText = '';
+    globalThis.fetch = (async (url: any, init: any) => {
+      if (!String(url).startsWith('https://llm.test')) return realFetch(url, init);
+      const body = JSON.parse(init.body);
+      const u = [...body.messages].reverse().find((x: any) => x.role === 'user');
+      userText = typeof u.content === 'string' ? u.content : u.content.map((p: any) => p.text ?? '').join('\n');
+      const enc = new TextEncoder();
+      return new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\ndata: [DONE]\n\n`)); c.close(); } }), { headers: { 'content-type': 'text/event-stream' } });
+    }) as any;
+    try {
+      const conv = await (await api('/conversations', { method: 'POST', body: '{}' })).json();
+      const { runTurn } = await import('./chat/engine.js');
+      for await (const ev of runTurn({ conversationId: conv.id, content: 'what is in these?', attachments: [pdf.id, docx.id], mode: 'smart' })) void ev;
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(userText).toContain('Quarterly zebra report');
+    expect(userText).toContain('Memo about giraffes');
+    expect(userText).toContain('text extracted from PDF');
+  });
+
+  it('MCP OAuth 2.1: discovery, dynamic registration, PKCE callback, vault tokens, refresh; static tokens still work', async () => {
+    await api('/settings', { method: 'PUT', body: JSON.stringify({ mcp_allow_private_hosts: true }) });
+    const MCP = 'https://mcp.oauth.test/mcp';
+    const AS = 'https://auth.oauth.test';
+    let issued = 0;
+    let rejectToken = '';
+    let lastVerifierOk = false;
+    let challenge = '';
+    const registrations: any[] = [];
+    const json = (status: number, body: unknown, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+    const rpc = (req: any, auth: string | null, expected: string) => {
+      if (auth !== expected) return json(401, { error: 'unauthorized' }, { 'www-authenticate': `Bearer resource_metadata="https://mcp.oauth.test/.well-known/oauth-protected-resource/mcp"` });
+      if (!req.id) return new Response(null, { status: 202 });
+      if (req.method === 'initialize') return json(200, { jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2025-06-18', capabilities: {} } });
+      if (req.method === 'tools/list') return json(200, { jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'echo', description: 'Echo', inputSchema: { type: 'object' } }] } });
+      return json(200, { jsonrpc: '2.0', id: req.id, error: { message: 'unknown' } });
+    };
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      const headers = new Headers(init.headers ?? {});
+      if (u === MCP) {
+        const tok = headers.get('authorization');
+        const current = `Bearer at${issued}`;
+        return rpc(JSON.parse(init.body), tok === `Bearer ${rejectToken}` ? 'rejected' : tok, current);
+      }
+      if (u === 'https://mcp.static.test/mcp') return rpc(JSON.parse(init.body), headers.get('authorization'), 'Bearer static-secret');
+      if (u === 'https://mcp.oauth.test/.well-known/oauth-protected-resource/mcp') return json(200, { resource: MCP, authorization_servers: [AS], scopes_supported: ['tools'] });
+      if (u === `${AS}/.well-known/oauth-authorization-server`)
+        return json(200, { issuer: AS, authorization_endpoint: `${AS}/authorize`, token_endpoint: `${AS}/token`, registration_endpoint: `${AS}/register`, code_challenge_methods_supported: ['S256'] });
+      if (u === `${AS}/register`) {
+        registrations.push(JSON.parse(init.body));
+        return json(201, { client_id: 'aegis-client' });
+      }
+      if (u === `${AS}/token`) {
+        const f = new URLSearchParams(init.body);
+        if (f.get('client_id') !== 'aegis-client' || f.get('resource') !== MCP) return json(400, { error: 'invalid_client' });
+        if (f.get('grant_type') === 'authorization_code') {
+          const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(f.get('code_verifier') ?? '')));
+          const { b64urlEncode } = await import('./lib/base64.js');
+          lastVerifierOk = b64urlEncode(digest) === challenge && f.get('code') === 'the-code';
+          if (!lastVerifierOk) return json(400, { error: 'invalid_grant' });
+          issued = 1;
+          return json(200, { access_token: 'at1', refresh_token: 'rt1', expires_in: 3600, token_type: 'Bearer' });
+        }
+        if (f.get('grant_type') === 'refresh_token' && f.get('refresh_token') === 'rt1') {
+          issued = 2;
+          return json(200, { access_token: 'at2', expires_in: 3600 });
+        }
+        return json(400, { error: 'invalid_grant' });
+      }
+      return realFetch(url, init);
+    }) as any;
+    try {
+      const srv = await (await api('/mcp', { method: 'POST', body: JSON.stringify({ name: 'OAuthy', url: MCP, authType: 'oauth' }) })).json();
+      expect(srv.authType).toBe('oauth');
+      expect(srv.oauthConnected).toBe(false);
+      // not connected yet: a clear error, no unauthenticated call
+      const before = await api(`/mcp/servers/${srv.id}/tools`);
+      expect(before.status).toBe(502);
+      expect((await before.json()).error).toMatch(/not connected/);
+
+      // returnTo must be the requesting page's origin
+      const wrong = await api(`/mcp/servers/${srv.id}/oauth/start`, { method: 'POST', headers: { origin: 'https://app.test' }, body: JSON.stringify({ returnTo: 'https://evil.test' }) });
+      expect(wrong.status).toBe(400);
+
+      const start = await api(`/mcp/servers/${srv.id}/oauth/start`, {
+        method: 'POST',
+        headers: { origin: 'https://app.test' },
+        body: JSON.stringify({ redirectUri: 'https://app.test/api/mcp/oauth/callback', returnTo: 'https://app.test' }),
+      });
+      expect(start.status).toBe(200);
+      const { authorizationUrl, registered } = await start.json();
+      expect(registered).toBe(true);
+      expect(registrations[0].redirect_uris).toEqual(['https://app.test/api/mcp/oauth/callback']);
+      const au = new URL(authorizationUrl);
+      expect(au.origin + au.pathname).toBe(`${AS}/authorize`);
+      expect(au.searchParams.get('code_challenge_method')).toBe('S256');
+      expect(au.searchParams.get('resource')).toBe(MCP);
+      expect(au.searchParams.get('scope')).toBe('tools');
+      challenge = au.searchParams.get('code_challenge')!;
+      const state = au.searchParams.get('state')!;
+
+      // the browser comes back without a session cookie (SameSite=Strict)
+      const cb = await m.app.request(`/api/mcp/oauth/callback?code=the-code&state=${encodeURIComponent(state)}`);
+      expect(cb.status).toBe(302);
+      expect(cb.headers.get('location')).toBe(`https://app.test/mcp?oauth=connected&server=${srv.id}`);
+      expect(lastVerifierOk).toBe(true);
+      // state is single use
+      expect((await m.app.request(`/api/mcp/oauth/callback?code=the-code&state=${encodeURIComponent(state)}`)).status).toBe(400);
+
+      const view = (await (await api('/mcp')).json()).find((x: any) => x.id === srv.id);
+      expect(view.oauthConnected).toBe(true);
+      const sec = (await (await api('/secrets')).json()).find((x: any) => x.id === view.oauthSecretId);
+      expect(sec.kind).toBe('mcp-oauth');
+      expect(sec.allowedDomains).toEqual(['mcp.oauth.test']);
+      expect(JSON.stringify(sec)).not.toContain('at1');
+      const { pool } = await import('./db/client.js');
+      const raw = await pool.query('SELECT ciphertext FROM secrets WHERE id = $1', [view.oauthSecretId]);
+      expect(raw.rows[0].ciphertext).not.toContain('rt1'); // encrypted at rest
+
+      const tools = await (await api(`/mcp/servers/${srv.id}/tools`)).json();
+      expect(tools.map((t: any) => t.name)).toEqual(['echo']);
+
+      // the server starts rejecting at1: the client refreshes with rt1 and retries
+      rejectToken = 'at1';
+      const { invalidateMcpToolCache } = await import('./mcp/client.js');
+      invalidateMcpToolCache();
+      const again = await api(`/mcp/servers/${srv.id}/tools`);
+      expect(again.status).toBe(200);
+      expect(issued).toBe(2);
+
+      // an error from the authorization server comes back to the MCP page
+      const start2 = await (await api(`/mcp/servers/${srv.id}/oauth/start`, { method: 'POST', headers: { origin: 'https://app.test' }, body: JSON.stringify({ redirectUri: 'https://app.test/api/mcp/oauth/callback', returnTo: 'https://app.test' }) })).json();
+      expect(start2.registered).toBe(false); // the registered client is reused
+      const st2 = new URL(start2.authorizationUrl).searchParams.get('state')!;
+      const denied = await m.app.request(`/api/mcp/oauth/callback?error=access_denied&state=${encodeURIComponent(st2)}`);
+      expect(denied.headers.get('location')).toMatch(/^https:\/\/app\.test\/mcp\?oauth=error&message=.*access_denied/);
+
+      // disconnect removes the vault secret; deleting the server too
+      const disc = await (await api(`/mcp/servers/${srv.id}/oauth`, { method: 'DELETE' })).json();
+      expect(disc.oauthConnected).toBe(false);
+      expect((await (await api('/secrets')).json()).some((x: any) => x.id === view.oauthSecretId)).toBe(false);
+
+      // static header token mode keeps working
+      const st = await (await api('/mcp', { method: 'POST', body: JSON.stringify({ name: 'Static', url: 'https://mcp.static.test/mcp', token: 'static-secret' }) })).json();
+      expect(st.authType).toBe('token');
+      expect(st.hasToken).toBe(true);
+      expect((await (await api(`/mcp/servers/${st.id}/tools`)).json()).map((t: any) => t.name)).toEqual(['echo']);
+      await api(`/mcp/${st.id}`, { method: 'DELETE' });
+      await api(`/mcp/${srv.id}`, { method: 'DELETE' });
+    } finally {
+      globalThis.fetch = realFetch;
+      await api('/settings', { method: 'PUT', body: JSON.stringify({ mcp_allow_private_hosts: null }) });
+    }
+  });
+
   it('backup: round-trips data, and a failed restore leaves the database untouched', async () => {
     const { createBackup, restoreBackup } = await import('./backup/backup.js');
     await api('/secrets', { method: 'POST', body: JSON.stringify({ name: 'svc', value: 'v', allowedDomains: 'api.example.com' }) });

@@ -76,15 +76,15 @@ export default function ConsolePage() {
         <Stat label={t('console.tasks')} value={String(taskTotal)} />
         <Stat label={t('console.approvals')} value={String(approvals.length)} />
       </div>
-      {err && <div style={{ color: '#f87171', marginBottom: 8 }}>{err}</div>}
+      {err && <div style={{ color: 'var(--danger)', marginBottom: 8 }}>{err}</div>}
 
       <Card title={t('console.approvals')}>
-        {approvals.length ? approvals.map((a) => <ApprovalItem key={a.id} a={a} onDone={load} />) : <div style={{ color: '#6b7280', fontSize: 14 }}>No pending approvals.</div>}
+        {approvals.length ? approvals.map((a) => <ApprovalItem key={a.id} a={a} onDone={load} />) : <div style={{ color: 'var(--faint)', fontSize: 14 }}>No pending approvals.</div>}
       </Card>
 
       {!agents.length && (
         <Empty>
-          Tasks and group chats are run by agents, and you have none yet. <Link to="/agents" style={{ color: '#a5b4fc' }}>Create an agent</Link> first.
+          Tasks and group chats are run by agents, and you have none yet. <Link to="/agents" style={{ color: 'var(--accent-text)' }}>Create an agent</Link> first.
         </Empty>
       )}
       <Card title={t('console.tasks')} actions={<Button variant="ghost" onClick={() => guard(() => api('/tasks/run', { method: 'POST', body: '{}' }))}>Run queued now</Button>}>
@@ -96,16 +96,16 @@ export default function ConsolePage() {
           <Input placeholder="task description" value={taskForm.description} onChange={(e) => setTaskForm({ ...taskForm, description: e.target.value })} />
           <Button onClick={dispatch} disabled={busy || !taskForm.agentId || !taskForm.description.trim()}>{t('console.dispatch')}</Button>
         </div>
-        {!tasks.length && <div style={{ color: '#6b7280', fontSize: 13 }}>No tasks yet. Pick an agent, describe the job and press Dispatch — it runs in the background and the result shows here.</div>}
+        {!tasks.length && <div style={{ color: 'var(--faint)', fontSize: 13 }}>No tasks yet. Pick an agent, describe the job and press Dispatch — it runs in the background and the result shows here.</div>}
         {tasks.map((tk) => (
-          <div key={tk.id} style={{ fontSize: 13, color: '#cbd5e1', borderTop: '1px solid #1f2937', padding: '6px 0' }}>
+          <div key={tk.id} style={{ fontSize: 13, color: 'var(--text-2)', borderTop: '1px solid var(--border)', padding: '6px 0' }}>
             <div style={{ display: 'flex', gap: 8 }}>
-              <span style={{ width: 80, color: tk.status === 'failed' ? '#f87171' : tk.status === 'done' ? '#4ade80' : '#fbbf24' }}>{tk.status}</span>
+              <span style={{ width: 80, color: tk.status === 'failed' ? 'var(--danger)' : tk.status === 'done' ? 'var(--ok)' : 'var(--warn)' }}>{tk.status}</span>
               <span style={{ width: 120 }}>{name(tk.agentId)}</span>
               <span style={{ flex: 1 }}>{tk.payload?.description}</span>
               {(tk.status === 'pending' || tk.status === 'running') && <Button variant="ghost" onClick={() => guard(() => api(`/tasks/${tk.id}/cancel`, { method: 'POST', body: '{}' }))}>Cancel</Button>}
             </div>
-            {(tk.result?.content || tk.error) && <div style={{ color: tk.error ? '#f87171' : '#9ca3af', whiteSpace: 'pre-wrap', marginTop: 4 }}>{tk.error ?? String(tk.result.content).slice(0, 600)}</div>}
+            {(tk.result?.content || tk.error) && <div style={{ color: tk.error ? 'var(--danger)' : 'var(--muted)', whiteSpace: 'pre-wrap', marginTop: 4 }}>{tk.error ?? String(tk.result.content).slice(0, 600)}</div>}
           </div>
         ))}
       </Card>
@@ -119,22 +119,22 @@ export default function ConsolePage() {
             <option value="mention">@mention only</option>
           </Select>
           {agents.map((a) => (
-            <label key={a.id} style={{ fontSize: 13, color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <label key={a.id} style={{ fontSize: 13, color: 'var(--text-2)', display: 'flex', alignItems: 'center', gap: 4 }}>
               <input type="checkbox" checked={chatForm.agentIds.includes(a.id)} onChange={(e) => setChatForm({ ...chatForm, agentIds: e.target.checked ? [...chatForm.agentIds, a.id] : chatForm.agentIds.filter((x) => x !== a.id) })} />
               {a.name}
             </label>
           ))}
           <Button onClick={createChat} disabled={busy || !chatForm.name || !chatForm.agentIds.length}>{t('console.newGroupChat')}</Button>
         </div>
-        {!chats.length && <div style={{ color: '#6b7280', fontSize: 13 }}>No group chats yet. Name one, tick two or more agents and create it; then post a message and press Next speaker.</div>}
+        {!chats.length && <div style={{ color: 'var(--faint)', fontSize: 13 }}>No group chats yet. Name one, tick two or more agents and create it; then post a message and press Next speaker.</div>}
         {chats.map((c) => (
-          <div key={c.id} style={{ borderTop: '1px solid #1f2937', padding: '6px 0' }}>
+          <div key={c.id} style={{ borderTop: '1px solid var(--border)', padding: '6px 0' }}>
             <Button variant="ghost" onClick={() => (openChat?.id === c.id ? setOpenChat(null) : openGroup(c))}>{c.name} · {c.mode} · {c.agentIds.map(name).join(', ')}</Button>
             {openChat?.id === c.id && (
               <div style={{ marginTop: 8 }}>
                 {chatMsgs.map((m) => (
-                  <div key={m.id} style={{ fontSize: 13, color: '#d1d5db', marginBottom: 6, whiteSpace: 'pre-wrap' }}>
-                    <strong style={{ color: m.authorKind === 'agent' ? '#a5b4fc' : '#fbbf24' }}>{m.authorKind === 'agent' ? name(m.agentId) : 'you'}:</strong> {m.content}
+                  <div key={m.id} style={{ fontSize: 13, color: 'var(--text-2b)', marginBottom: 6, whiteSpace: 'pre-wrap' }}>
+                    <strong style={{ color: m.authorKind === 'agent' ? 'var(--accent-text)' : 'var(--warn)' }}>{m.authorKind === 'agent' ? name(m.agentId) : 'you'}:</strong> {m.content}
                   </div>
                 ))}
                 <div style={{ display: 'flex', gap: 8 }}>
