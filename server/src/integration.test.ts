@@ -57,6 +57,7 @@ run('integration (real Postgres)', () => {
     m = {
       db: (await import('./db/client.js')).db,
       schema: await import('./db/schema.js'),
+      drizzle: await import('drizzle-orm'),
       app: (await import('./app.js')).createApp(),
       owner: await import('./auth/owner.js'),
       session: await import('./auth/session.js'),
@@ -252,6 +253,115 @@ run('integration (real Postgres)', () => {
       const b2 = await (await api(`/conversations/${conv2.id}/messages?leaf=${ev2.find((e) => e.type === 'done').leafId}`)).json();
       expect(b2[1].usage).toEqual({ promptTokens: 10, completionTokens: 5, costUsd: null });
     } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('chat turns: running state is in the database, so another instance sees it and can stop it', async () => {
+    const { TurnTracker } = await import('./chat/turns.js');
+    const conv = await (await api('/conversations', { method: 'POST', body: '{}' })).json();
+    // Two trackers = two server instances sharing one database; the API's own tracker is a third.
+    const a = new TurnTracker();
+    const b = new TurnTracker();
+    const abortA = new AbortController();
+    const turnA = await a.start(conv.id, abortA);
+    expect(await b.isRunning(conv.id)).toBe(true);
+    expect(await (await api(`/chat/${conv.id}/running`)).json()).toEqual({ running: true });
+    // Stop on another instance: recorded in the DB, the owning turn aborts on its next heartbeat.
+    expect(await (await api(`/chat/${conv.id}/stop`, { method: 'POST', body: '{}' })).json()).toEqual({ ok: true, stopped: true });
+    expect(abortA.signal.aborted).toBe(false);
+    await turnA.beat();
+    expect(abortA.signal.aborted).toBe(true);
+    await turnA.end();
+    expect(await b.isRunning(conv.id)).toBe(false);
+    expect(await (await api(`/chat/${conv.id}/running`)).json()).toEqual({ running: false });
+    expect(await (await api(`/chat/${conv.id}/stop`, { method: 'POST', body: '{}' })).json()).toEqual({ ok: true, stopped: false });
+    // a new turn starts with the stop flag cleared
+    const abortA2 = new AbortController();
+    const turnA2 = await a.start(conv.id, abortA2);
+    await turnA2.beat();
+    expect(abortA2.signal.aborted).toBe(false);
+    await turnA2.end();
+    // conversation updates from the turn bookkeeping never move it in the list
+    const [row] = await m.db.select().from(m.schema.conversations).where(m.drizzle.eq(m.schema.conversations.id, conv.id));
+    expect(row.updatedAt.toISOString()).toBe(new Date(conv.updatedAt).toISOString());
+  });
+
+  it('chat turns: a missed heartbeat expires the turn; a newer turn is not cleared by an older one', async () => {
+    const { TurnTracker } = await import('./chat/turns.js');
+    const { pool } = await import('./db/client.js');
+    const conv = await (await api('/conversations', { method: 'POST', body: '{}' })).json();
+    const a = new TurnTracker();
+    const b = new TurnTracker();
+    const turnA = await a.start(conv.id, new AbortController());
+    await pool.query(`UPDATE conversations SET turn_heartbeat_at = now() - interval '31 seconds' WHERE id = $1`, [conv.id]);
+    expect(await b.isRunning(conv.id)).toBe(false); // the instance running it is gone
+    expect(await a.isRunning(conv.id)).toBe(true); // local fast path on the owning instance
+    expect(await (await api(`/chat/${conv.id}/stop`, { method: 'POST', body: '{}' })).json()).toEqual({ ok: true, stopped: false });
+    await turnA.beat(); // still alive after all: the heartbeat brings it back
+    expect(await b.isRunning(conv.id)).toBe(true);
+    // another instance starts a newer turn in the same conversation; the old one ending must not clear it
+    const turnB = await b.start(conv.id, new AbortController());
+    await turnA.end();
+    expect(await new TurnTracker().isRunning(conv.id)).toBe(true);
+    await turnB.end();
+    expect(await new TurnTracker().isRunning(conv.id)).toBe(false);
+  });
+
+  it('chat turns: POST /chat streams while the turn is recorded as running, and clears it at the end', async () => {
+    const { TurnTracker } = await import('./chat/turns.js');
+    const { pool } = await import('./db/client.js');
+    await api('/providers/chat', {
+      method: 'PUT',
+      body: JSON.stringify({ list: [{ id: 'relay', provider: 'custom', name: 'relay', model: 'relay-model', baseUrl: 'https://llm.test/v1', enabled: true }] }),
+    });
+    const enc = new TextEncoder();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init: any) => {
+      if (!String(url).startsWith('https://llm.test')) return realFetch(url, init);
+      return new Response(
+        new ReadableStream({
+          async start(c) {
+            c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'part one ' } }] })}\n\n`));
+            await gate;
+            c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'part two' } }] })}\n\n`));
+            c.enqueue(enc.encode('data: [DONE]\n\n'));
+            c.close();
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      );
+    }) as any;
+    try {
+      const conv = await (await api('/conversations', { method: 'POST', body: '{}' })).json();
+      const res = await api(`/chat/${conv.id}`, { method: 'POST', body: JSON.stringify({ content: 'hi', mode: 'smart' }) });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const dec = new TextDecoder();
+      let text = '';
+      while (!text.includes('part one')) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += dec.decode(value);
+      }
+      const live = (await pool.query('SELECT turn_id, turn_heartbeat_at FROM conversations WHERE id = $1', [conv.id])).rows[0];
+      expect(live.turn_id).toBeTruthy();
+      expect(live.turn_heartbeat_at).toBeTruthy();
+      expect(await new TurnTracker().isRunning(conv.id)).toBe(true); // what another instance sees
+      release();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += dec.decode(value);
+      }
+      expect(text).toContain('"type":"done"');
+      const after = (await pool.query('SELECT turn_id, turn_heartbeat_at, turn_stop_requested FROM conversations WHERE id = $1', [conv.id])).rows[0];
+      expect(after).toEqual({ turn_id: null, turn_heartbeat_at: null, turn_stop_requested: false });
+      expect(await (await api(`/chat/${conv.id}/running`)).json()).toEqual({ running: false });
+    } finally {
+      release();
       globalThis.fetch = realFetch;
     }
   });

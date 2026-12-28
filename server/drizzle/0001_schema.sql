@@ -424,3 +424,8 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_states (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_mcp_oauth_states_exp ON mcp_oauth_states(expires_at);
+
+-- running chat turns, visible to every server instance (serverless / multi-instance)
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS turn_id uuid;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS turn_heartbeat_at timestamptz;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS turn_stop_requested boolean NOT NULL DEFAULT false;
