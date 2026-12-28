@@ -1,11 +1,11 @@
 import type { InputHTMLAttributes, ButtonHTMLAttributes, ReactNode } from 'react';
 
 const inputStyle: React.CSSProperties = {
-  background: '#111827',
-  border: '1px solid #1f2937',
+  background: 'var(--panel)',
+  border: '1px solid var(--border)',
   borderRadius: 8,
   padding: '8px 12px',
-  color: '#e5e7eb',
+  color: 'var(--text)',
   width: '100%',
   fontSize: 14,
   outline: 'none',
@@ -25,14 +25,14 @@ export function Select(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
 
 export function Button({ children, variant = 'primary', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'ghost' | 'danger' }) {
   const bg = variant === 'danger' ? '#b91c1c' : variant === 'ghost' ? 'transparent' : '#3730a3';
-  const border = variant === 'ghost' ? '1px solid #1f2937' : '1px solid transparent';
+  const border = variant === 'ghost' ? '1px solid var(--border)' : '1px solid transparent';
   return (
     <button
       {...props}
       style={{
         background: bg,
         border,
-        color: variant === 'ghost' ? '#cbd5e1' : '#fff',
+        color: variant === 'ghost' ? 'var(--text-2)' : '#fff',
         borderRadius: 8,
         padding: '8px 16px',
         fontSize: 14,
@@ -48,9 +48,9 @@ export function Button({ children, variant = 'primary', ...props }: ButtonHTMLAt
 
 export function Card({ title, children, actions }: { title?: string; children: ReactNode; actions?: ReactNode }) {
   return (
-    <div style={{ border: '1px solid #1f2937', borderRadius: 12, background: '#111827', padding: 16, marginBottom: 16 }}>
+    <div style={{ border: '1px solid var(--border)', borderRadius: 12, background: 'var(--panel)', padding: 16, marginBottom: 16 }}>
       <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: title ? 12 : 0 }}>
-        {title && <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: '#f1f5f9', minWidth: 0, overflowWrap: 'anywhere' }}>{title}</h3>}
+        {title && <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: 'var(--text-strong)', minWidth: 0, overflowWrap: 'anywhere' }}>{title}</h3>}
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' }}>{actions}</div>
       </div>
       {children}
@@ -60,9 +60,9 @@ export function Card({ title, children, actions }: { title?: string; children: R
 
 export function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div style={{ border: '1px solid #1f2937', borderRadius: 10, background: '#0f172a', padding: '12px 16px', minWidth: 140 }}>
-      <div style={{ fontSize: 12, color: '#6b7280' }}>{label}</div>
-      <div style={{ fontSize: 20, fontWeight: 700, color: '#fff', marginTop: 4 }}>{value}</div>
+    <div style={{ border: '1px solid var(--border)', borderRadius: 10, background: 'var(--panel-2)', padding: '12px 16px', minWidth: 140 }}>
+      <div style={{ fontSize: 12, color: 'var(--faint)' }}>{label}</div>
+      <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--text-strong)', marginTop: 4 }}>{value}</div>
     </div>
   );
 }
@@ -73,7 +73,7 @@ export function PageHeader({ title, children, actions }: { title: string; childr
     <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
       <div style={{ flex: '1 1 260px' }}>
         <h2 style={{ margin: 0 }}>{title}</h2>
-        {children && <div style={{ fontSize: 13, color: '#9ca3af', marginTop: 4, maxWidth: 760, lineHeight: 1.5 }}>{children}</div>}
+        {children && <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 4, maxWidth: 760, lineHeight: 1.5 }}>{children}</div>}
       </div>
       {actions && <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>{actions}</div>}
     </div>
@@ -82,5 +82,5 @@ export function PageHeader({ title, children, actions }: { title: string; childr
 
 /** Shown when a list has nothing in it yet: what goes here and how to add it. */
 export function Empty({ children }: { children: ReactNode }) {
-  return <div style={{ border: '1px dashed #1f2937', borderRadius: 10, padding: 20, color: '#6b7280', fontSize: 14, textAlign: 'center', marginBottom: 16 }}>{children}</div>;
+  return <div style={{ border: '1px dashed var(--border)', borderRadius: 10, padding: 20, color: 'var(--faint)', fontSize: 14, textAlign: 'center', marginBottom: 16 }}>{children}</div>;
 }

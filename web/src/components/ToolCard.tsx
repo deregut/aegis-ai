@@ -11,25 +11,25 @@ export interface ToolCallState {
 
 export function ToolCard({ call, onApprove }: { call: ToolCallState; onApprove?: (id: string) => void }) {
   const [open, setOpen] = useState(false);
-  const color = call.status === 'error' ? '#f87171' : call.status === 'running' ? '#fbbf24' : call.status === 'done' ? '#4ade80' : '#94a3b8';
+  const color = call.status === 'error' ? 'var(--danger)' : call.status === 'running' ? 'var(--warn)' : call.status === 'done' ? 'var(--ok)' : 'var(--muted-2)';
   return (
-    <div style={{ border: '1px solid #1f2937', borderRadius: 8, margin: '6px 0', background: '#0f172a', overflow: 'hidden' }}>
+    <div style={{ border: '1px solid var(--border)', borderRadius: 8, margin: '6px 0', background: 'var(--panel-2)', overflow: 'hidden' }}>
       <button
         onClick={() => setOpen(!open)}
-        style={{ width: '100%', textAlign: 'left', padding: '8px 12px', background: 'transparent', border: 'none', color: '#e5e7eb', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}
+        style={{ width: '100%', textAlign: 'left', padding: '8px 12px', background: 'transparent', border: 'none', color: 'var(--text)', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}
       >
         <span style={{ width: 8, height: 8, borderRadius: 99, background: color, display: 'inline-block' }} />
         <span style={{ fontWeight: 600 }}>{call.name}</span>
-        <span style={{ marginLeft: 'auto', color: '#6b7280' }}>{t('common.view')}</span>
+        <span style={{ marginLeft: 'auto', color: 'var(--faint)' }}>{t('common.view')}</span>
       </button>
       {open && (
         <div style={{ padding: '0 12px 12px', fontSize: 12 }}>
-          <div style={{ color: '#9ca3af', marginBottom: 4 }}>input</div>
-          <pre style={{ background: '#111827', padding: 8, borderRadius: 6, overflowX: 'auto', whiteSpace: 'pre-wrap' }}>{call.arguments}</pre>
+          <div style={{ color: 'var(--muted)', marginBottom: 4 }}>input</div>
+          <pre style={{ background: 'var(--panel)', padding: 8, borderRadius: 6, overflowX: 'auto', whiteSpace: 'pre-wrap' }}>{call.arguments}</pre>
           {call.result !== undefined && (
             <>
-              <div style={{ color: '#9ca3af', margin: '8px 0 4px' }}>output</div>
-              <pre style={{ background: '#111827', padding: 8, borderRadius: 6, overflowX: 'auto', whiteSpace: 'pre-wrap', color: call.status === 'error' ? '#f87171' : '#d1d5db' }}>{call.result}</pre>
+              <div style={{ color: 'var(--muted)', margin: '8px 0 4px' }}>output</div>
+              <pre style={{ background: 'var(--panel)', padding: 8, borderRadius: 6, overflowX: 'auto', whiteSpace: 'pre-wrap', color: call.status === 'error' ? 'var(--danger)' : 'var(--text-2b)' }}>{call.result}</pre>
             </>
           )}
           {call.status === 'pending' && onApprove && (

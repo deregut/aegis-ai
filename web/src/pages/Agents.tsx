@@ -76,11 +76,11 @@ export default function AgentsPage() {
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
           <label style={lbl}>
-            Temperature <span style={{ color: '#6b7280' }}>0–2 · empty = model default</span>
+            Temperature <span style={{ color: 'var(--faint)' }}>0–2 · empty = model default</span>
             <Input inputMode="decimal" placeholder="e.g. 0.2 code, 0.9 writing" value={form.temperature} onChange={(e) => setForm({ ...form, temperature: e.target.value })} />
           </label>
           <label style={lbl}>
-            Top P <span style={{ color: '#6b7280' }}>0–1 · optional</span>
+            Top P <span style={{ color: 'var(--faint)' }}>0–1 · optional</span>
             <Input inputMode="decimal" placeholder="model default" value={form.topP} onChange={(e) => setForm({ ...form, topP: e.target.value })} />
           </label>
           <label style={lbl}>
@@ -88,19 +88,19 @@ export default function AgentsPage() {
             <Input inputMode="numeric" placeholder="model default" value={form.maxTokens} onChange={(e) => setForm({ ...form, maxTokens: e.target.value.replace(/\D/g, '') })} />
           </label>
         </div>
-        <div style={{ fontSize: 12, color: '#6b7280', marginTop: -4 }}>
+        <div style={{ fontSize: 12, color: 'var(--faint)', marginTop: -4 }}>
           Lower temperature = precise and repeatable (code, data, translation); higher = more varied wording (creative writing). Sent with every request this agent makes. OpenAI's own reasoning models (o-series, GPT-5) ignore sampling settings; on the Messages API temperature is capped at 1 and Top P is only used when temperature is empty.
         </div>
         <div style={lbl}>
           <span>
             Tools{' '}
-            <span style={{ color: '#6b7280' }}>
+            <span style={{ color: 'var(--faint)' }}>
               {form.tools.length ? `${form.tools.length} selected — the agent can only use these` : 'all tools (tick some to limit the agent to them)'}
             </span>
           </span>
-          <div style={{ border: '1px solid #1f2937', borderRadius: 8, padding: 10, maxHeight: 220, overflowY: 'auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: 4 }}>
+          <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, maxHeight: 220, overflowY: 'auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: 4 }}>
             {tools.map((t) => (
-              <label key={t.name} title={t.description} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13, color: t.policy === 'off' ? '#6b7280' : '#cbd5e1', fontFamily: 'ui-monospace, monospace' }}>
+              <label key={t.name} title={t.description} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13, color: t.policy === 'off' ? 'var(--faint)' : 'var(--text-2)', fontFamily: 'ui-monospace, monospace' }}>
                 <input type="checkbox" checked={form.tools.includes(t.name)} onChange={() => setForm({ ...form, tools: form.tools.includes(t.name) ? form.tools.filter((x) => x !== t.name) : [...form.tools, t.name] })} />
                 {t.name}
                 {t.policy === 'off' ? ' (off)' : ''}
@@ -114,7 +114,7 @@ export default function AgentsPage() {
             {Object.entries(MODES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </Select>
         </label>
-        {err && <div style={{ color: '#f87171', fontSize: 13 }}>{err}</div>}
+        {err && <div style={{ color: 'var(--danger)', fontSize: 13 }}>{err}</div>}
         <div style={{ display: 'flex', gap: 8 }}>
           <Button onClick={save} disabled={!form.name.trim()}>Save</Button>
           <Button variant="ghost" onClick={() => setEditing(null)}>Cancel</Button>
@@ -139,7 +139,7 @@ export default function AgentsPage() {
         An agent is a reusable assistant with its own instructions, model and permissions. Pick one in Chat, give it background tasks, put several in a group chat, or run it on a schedule.
       </PageHeader>
       {editing && formCard}
-      {err && !editing && <div style={{ color: '#9ca3af', fontSize: 13, marginBottom: 8 }}>{err}</div>}
+      {err && !editing && <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 8 }}>{err}</div>}
       {!list.length && !editing && <Empty>No agents yet. Without one, chats use the default assistant. Create an agent for a role you use often.</Empty>}
       {list.map((a) => (
         <Card
@@ -154,8 +154,8 @@ export default function AgentsPage() {
             </>
           }
         >
-          <div style={{ fontSize: 13, color: '#9ca3af', whiteSpace: 'pre-wrap', maxHeight: 80, overflow: 'hidden' }}>{a.instructions || 'No instructions.'}</div>
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>
+          <div style={{ fontSize: 13, color: 'var(--muted)', whiteSpace: 'pre-wrap', maxHeight: 80, overflow: 'hidden' }}>{a.instructions || 'No instructions.'}</div>
+          <div style={{ fontSize: 12, color: 'var(--faint)', marginTop: 6 }}>
             {a.enabled ? '' : 'disabled · '}
             {MODES[a.permissionMode]?.split(' —')[0] ?? a.permissionMode} · {a.model || 'default model'} · temperature {a.temperature ?? 'default'}
             {a.topP != null ? ` · top P ${a.topP}` : ''}
@@ -169,4 +169,4 @@ export default function AgentsPage() {
   );
 }
 
-const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: '#9ca3af' };
+const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: 'var(--muted)' };

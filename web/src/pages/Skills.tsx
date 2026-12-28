@@ -108,7 +108,7 @@ export default function SkillsPage() {
           !editing && (
             <>
               <label style={{ cursor: 'pointer' }}>
-                <span style={{ display: 'inline-block', border: '1px solid #1f2937', borderRadius: 8, padding: '8px 16px', fontSize: 14, color: '#cbd5e1' }}>Import SKILL.md</span>
+                <span style={{ display: 'inline-block', border: '1px solid var(--border)', borderRadius: 8, padding: '8px 16px', fontSize: 14, color: 'var(--text-2)' }}>Import SKILL.md</span>
                 <input type="file" accept=".md,text/markdown" hidden onChange={importFile} />
               </label>
               <Button onClick={() => open()}>New skill</Button>
@@ -122,7 +122,7 @@ export default function SkillsPage() {
       {editing && (
         <Card title={editing === 'new' ? 'New skill' : `Edit ${editing}`}>
           <div style={{ display: 'grid', gap: 12, maxWidth: 860 }}>
-            <label style={{ fontSize: 13, color: '#9ca3af', display: 'flex', gap: 6, alignItems: 'center' }}>
+            <label style={{ fontSize: 13, color: 'var(--muted)', display: 'flex', gap: 6, alignItems: 'center' }}>
               <input
                 type="checkbox"
                 checked={form.rawMode}
@@ -137,10 +137,10 @@ export default function SkillsPage() {
                 <label style={lbl}>
                   Name
                   <Input placeholder="e.g. weekly-report" value={form.name} disabled={editing !== 'new'} onChange={(e) => setForm({ ...form, name: e.target.value.toLowerCase().replace(/[\s_]+/g, '-') })} />
-                  {form.name && nameProblem(form.name) && <span style={{ color: '#f87171' }}>{nameProblem(form.name)}</span>}
+                  {form.name && nameProblem(form.name) && <span style={{ color: 'var(--danger)' }}>{nameProblem(form.name)}</span>}
                 </label>
                 <label style={lbl}>
-                  Description <span style={{ color: '#6b7280' }}>({form.description.length}/{DESC_MAX}) — what it does and when to use it; this is what the assistant reads to decide</span>
+                  Description <span style={{ color: 'var(--faint)' }}>({form.description.length}/{DESC_MAX}) — what it does and when to use it; this is what the assistant reads to decide</span>
                   <Textarea value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} style={{ minHeight: 60 }} placeholder="Writes the weekly status report from this week's chats and files. Use when asked for a weekly report or summary." />
                 </label>
                 <label style={lbl}>
@@ -152,7 +152,7 @@ export default function SkillsPage() {
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
               <div style={box}>
-                <div style={{ fontSize: 13, color: '#e5e7eb', marginBottom: 6 }}>Agents {form.agentIds.length ? `(${form.agentIds.length} selected)` : '— all agents and the default assistant'}</div>
+                <div style={{ fontSize: 13, color: 'var(--text)', marginBottom: 6 }}>Agents {form.agentIds.length ? `(${form.agentIds.length} selected)` : '— all agents and the default assistant'}</div>
                 {agents.length ? (
                   agents.map((a) => (
                     <label key={a.id} style={chk}>
@@ -160,12 +160,12 @@ export default function SkillsPage() {
                     </label>
                   ))
                 ) : (
-                  <div style={{ fontSize: 12, color: '#6b7280' }}>No agents yet — the skill is available to the default assistant.</div>
+                  <div style={{ fontSize: 12, color: 'var(--faint)' }}>No agents yet — the skill is available to the default assistant.</div>
                 )}
-                {form.agentIds.length > 0 && <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>Only the ticked agents can use it (not the default assistant).</div>}
+                {form.agentIds.length > 0 && <div style={{ fontSize: 12, color: 'var(--faint)', marginTop: 4 }}>Only the ticked agents can use it (not the default assistant).</div>}
               </div>
               <div style={box}>
-                <div style={{ fontSize: 13, color: '#e5e7eb', marginBottom: 6 }}>Models {form.models.length ? `(${form.models.length} selected)` : '— any model'}</div>
+                <div style={{ fontSize: 13, color: 'var(--text)', marginBottom: 6 }}>Models {form.models.length ? `(${form.models.length} selected)` : '— any model'}</div>
                 {models.length ? (
                   models.map((m) => (
                     <label key={m} style={chk}>
@@ -173,7 +173,7 @@ export default function SkillsPage() {
                     </label>
                   ))
                 ) : (
-                  <div style={{ fontSize: 12, color: '#6b7280' }}>No chat models configured yet.</div>
+                  <div style={{ fontSize: 12, color: 'var(--faint)' }}>No chat models configured yet.</div>
                 )}
                 {form.models.filter((m) => !models.includes(m)).map((m) => (
                   <label key={m} style={chk}>
@@ -183,7 +183,7 @@ export default function SkillsPage() {
               </div>
             </div>
 
-            {err && <div style={{ color: '#f87171', fontSize: 13 }}>{err}</div>}
+            {err && <div style={{ color: 'var(--danger)', fontSize: 13 }}>{err}</div>}
             <div style={{ display: 'flex', gap: 8 }}>
               <Button onClick={save}>Save skill</Button>
               <Button variant="ghost" onClick={() => setEditing(null)}>Cancel</Button>
@@ -204,14 +204,14 @@ export default function SkillsPage() {
             </>
           }
         >
-          <div style={{ fontSize: 13, color: '#9ca3af' }}>{s.description || 'No description.'}</div>
-          <div style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>{scopeText(s)}</div>
+          <div style={{ fontSize: 13, color: 'var(--muted)' }}>{s.description || 'No description.'}</div>
+          <div style={{ fontSize: 12, color: 'var(--faint)', marginTop: 6 }}>{scopeText(s)}</div>
         </Card>
       ))}
     </div>
   );
 }
 
-const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: '#9ca3af' };
-const box: React.CSSProperties = { border: '1px solid #1f2937', borderRadius: 8, padding: 10, maxHeight: 220, overflowY: 'auto' };
-const chk: React.CSSProperties = { display: 'flex', gap: 6, alignItems: 'center', fontSize: 13, color: '#cbd5e1', padding: '2px 0' };
+const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: 'var(--muted)' };
+const box: React.CSSProperties = { border: '1px solid var(--border)', borderRadius: 8, padding: 10, maxHeight: 220, overflowY: 'auto' };
+const chk: React.CSSProperties = { display: 'flex', gap: 6, alignItems: 'center', fontSize: 13, color: 'var(--text-2)', padding: '2px 0' };

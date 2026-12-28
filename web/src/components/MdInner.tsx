@@ -1,3 +1,4 @@
+import { currentTheme } from '../theme';
 import { memo, useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -14,7 +15,7 @@ function Mermaid({ code }: { code: string }) {
     let cancelled = false;
     import('mermaid')
       .then(async ({ default: mermaid }) => {
-        mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' });
+        mermaid.initialize({ startOnLoad: false, theme: currentTheme() === 'light' ? 'default' : 'dark', securityLevel: 'strict' });
         const { svg } = await mermaid.render(`m${Math.random().toString(36).slice(2)}`, code);
         if (!cancelled && ref.current) ref.current.innerHTML = svg;
       })
@@ -23,7 +24,7 @@ function Mermaid({ code }: { code: string }) {
       cancelled = true;
     };
   }, [code]);
-  if (err) return <pre style={{ color: '#f87171' }}>{code}</pre>;
+  if (err) return <pre style={{ color: 'var(--danger)' }}>{code}</pre>;
   return <div ref={ref} />;
 }
 
@@ -35,7 +36,7 @@ function Pre(props: any) {
   if (lang === 'mermaid') return <>{props.children}</>;
   return (
     <div style={{ position: 'relative' }}>
-      <div style={{ position: 'absolute', top: 6, right: 8, display: 'flex', gap: 8, alignItems: 'center', fontSize: 11, color: '#64748b' }}>
+      <div style={{ position: 'absolute', top: 6, right: 8, display: 'flex', gap: 8, alignItems: 'center', fontSize: 11, color: 'var(--faint-2)' }}>
         {lang && <span>{lang}</span>}
         <button
           onClick={() => {
@@ -43,7 +44,7 @@ function Pre(props: any) {
             setCopied(true);
             setTimeout(() => setCopied(false), 1500);
           }}
-          style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 6, color: '#cbd5e1', fontSize: 11, padding: '2px 8px', cursor: 'pointer' }}
+          style={{ background: 'var(--border-2)', border: '1px solid var(--border-3)', borderRadius: 6, color: 'var(--text-2)', fontSize: 11, padding: '2px 8px', cursor: 'pointer' }}
         >
           {copied ? 'Copied' : 'Copy'}
         </button>

@@ -7,6 +7,7 @@ import { getSetting } from '../settings/store.js';
 import { readSse } from '../llm/sse.js';
 import { registerToolProvider, type Tool } from '../tools/registry.js';
 import { logger } from '../lib/logger.js';
+import { getOAuthAccessToken } from './oauth.js';
 
 /**
  * MCP client over Streamable HTTP (protocol 2025-06-18): initialize once per
@@ -22,6 +23,9 @@ export interface McpServerConfig {
   transport: string;
   url: string;
   headersSecretId?: string | null;
+  /** 'token' (static header token, default) | 'oauth' */
+  authType?: string;
+  oauthSecretId?: string | null;
 }
 
 const PROTOCOL_VERSION = '2025-06-18';
@@ -37,12 +41,16 @@ let rpcId = 1;
 
 export async function listMcpServers(): Promise<McpServerConfig[]> {
   const rows = await db.select().from(mcpServers).where(eq(mcpServers.enabled, true));
-  return rows.map((r) => ({ id: r.id, name: r.name, transport: r.transport, url: r.url, headersSecretId: r.headersSecretId }));
+  return rows.map(toConfig);
+}
+
+function toConfig(r: typeof mcpServers.$inferSelect): McpServerConfig {
+  return { id: r.id, name: r.name, transport: r.transport, url: r.url, headersSecretId: r.headersSecretId, authType: r.authType, oauthSecretId: r.oauthSecretId };
 }
 
 export async function getMcpServer(id: string): Promise<McpServerConfig | null> {
   const [r] = await db.select().from(mcpServers).where(eq(mcpServers.id, id));
-  return r ? { id: r.id, name: r.name, transport: r.transport, url: r.url, headersSecretId: r.headersSecretId } : null;
+  return r ? toConfig(r) : null;
 }
 
 /** Private/LAN MCP servers are refused unless the owner enabled `mcp_allow_private_hosts`. */
@@ -56,7 +64,7 @@ async function checkUrl(url: string): Promise<void> {
   await assertPublicUrl(url);
 }
 
-async function baseHeaders(server: McpServerConfig, session?: Session): Promise<Record<string, string>> {
+async function baseHeaders(server: McpServerConfig, session?: Session, forceRefresh = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
@@ -65,7 +73,10 @@ async function baseHeaders(server: McpServerConfig, session?: Session): Promise<
     headers['MCP-Protocol-Version'] = session.protocolVersion;
     if (session.id) headers['Mcp-Session-Id'] = session.id;
   }
-  if (server.headersSecretId) {
+  if (server.authType === 'oauth') {
+    // OAuth 2.1: a vault-stored access token, refreshed when it expires.
+    headers.Authorization = `Bearer ${await getOAuthAccessToken(server, { force: forceRefresh })}`;
+  } else if (server.headersSecretId) {
     // The token belongs to this server row, so it is always sent to it.
     // Never fall back to an unauthenticated request: say why it can't be sent.
     const r = await readAttachedSecret(server.headersSecretId);
@@ -128,18 +139,26 @@ async function readResponse(res: Response, id: number, signal?: AbortSignal): Pr
 async function initialize(server: McpServerConfig, signal?: AbortSignal): Promise<Session> {
   await checkUrl(server.url);
   const id = rpcId++;
-  const initHeaders = await baseHeaders(server);
-  const res = await fetch(server.url, {
-    method: 'POST',
-    headers: initHeaders,
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id,
-      method: 'initialize',
-      params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'aegis', version: '1.1.0' } },
-    }),
-    signal,
-  });
+  let initHeaders = await baseHeaders(server);
+  const send = () =>
+    fetch(server.url, {
+      method: 'POST',
+      headers: initHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        method: 'initialize',
+        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'aegis', version: '1.1.0' } },
+      }),
+      signal,
+    });
+  let res = await send();
+  if (res.status === 401 && server.authType === 'oauth') {
+    // The access token was rejected: refresh it once and retry.
+    await res.body?.cancel();
+    initHeaders = await baseHeaders(server, undefined, true);
+    res = await send();
+  }
   if (!res.ok) throw await httpError('initialize', res, initHeaders);
   const sessionId = res.headers.get('mcp-session-id') ?? undefined;
   const msg = await readResponse(res, id, signal);
@@ -166,10 +185,13 @@ async function getSession(server: McpServerConfig, signal?: AbortSignal): Promis
 export async function mcpRequest(server: McpServerConfig, method: string, params?: unknown, timeoutMs = 60_000, outerSignal?: AbortSignal): Promise<unknown> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let refreshed = false;
+  let forceRefresh = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
     const session = await getSession(server, signal);
     const id = rpcId++;
-    const reqHeaders = await baseHeaders(server, session);
+    const reqHeaders = await baseHeaders(server, session, forceRefresh);
+    forceRefresh = false;
     const res = await fetch(server.url, {
       method: 'POST',
       headers: reqHeaders,
@@ -179,6 +201,13 @@ export async function mcpRequest(server: McpServerConfig, method: string, params
     // 404 with a session id = session expired on the server: re-initialize once.
     if (res.status === 404 && session.id && attempt === 0) {
       sessions.delete(server.id);
+      await res.body?.cancel();
+      continue;
+    }
+    // OAuth access token rejected mid-session: refresh once and retry.
+    if (res.status === 401 && server.authType === 'oauth' && !refreshed) {
+      refreshed = true;
+      forceRefresh = true;
       await res.body?.cancel();
       continue;
     }

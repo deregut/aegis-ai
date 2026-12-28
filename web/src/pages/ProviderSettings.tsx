@@ -18,10 +18,10 @@ interface Draft extends ChatProviderRow {
   apiKey?: string;
 }
 
-const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: '#9ca3af' };
-const muted: React.CSSProperties = { fontSize: 12, color: '#6b7280' };
-const ok = '#4ade80';
-const bad = '#f87171';
+const lbl: React.CSSProperties = { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13, color: 'var(--muted)' };
+const muted: React.CSSProperties = { fontSize: 12, color: 'var(--faint)' };
+const ok = 'var(--ok)';
+const bad = 'var(--danger)';
 
 /** Chat providers carry no built-in vendors: the owner picks a wire format and supplies the endpoint. */
 const CHAT_FORMATS = [
@@ -135,7 +135,7 @@ function ChatProviderForm(props: { initial: Draft; isNew: boolean; onSave: (d: D
 
   return (
     <div style={{ border: '1px solid #3730a3', borderRadius: 10, padding: 14, marginBottom: 12, display: 'grid', gap: 12 }}>
-      <div style={{ fontWeight: 600, color: '#e5e7eb' }}>{props.isNew ? 'New provider' : `Edit ${props.initial.name}`}</div>
+      <div style={{ fontWeight: 600, color: 'var(--text)' }}>{props.isNew ? 'New provider' : `Edit ${props.initial.name}`}</div>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
         <label style={lbl}>
           Name
@@ -160,21 +160,21 @@ function ChatProviderForm(props: { initial: Draft; isNew: boolean; onSave: (d: D
 
       <div style={{ display: 'grid', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ fontSize: 13, color: '#9ca3af' }}>Models ({selected.length} selected)</span>
+          <span style={{ fontSize: 13, color: 'var(--muted)' }}>Models ({selected.length} selected)</span>
           <Button variant="ghost" onClick={fetchModels} disabled={!!busy} style={{ marginLeft: 'auto' }}>{busy === 'fetch' ? 'Loading…' : 'Fetch models'}</Button>
         </div>
         {selected.length > 0 && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {selected.map((m) => (
-              <span key={m} style={{ background: '#1e1b4b', color: '#c7d2fe', borderRadius: 999, padding: '2px 10px', fontSize: 12, display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+              <span key={m} style={{ background: 'var(--chip-bg)', color: 'var(--chip-text)', borderRadius: 999, padding: '2px 10px', fontSize: 12, display: 'inline-flex', gap: 6, alignItems: 'center' }}>
                 {m}
-                <button onClick={() => toggle(m)} style={{ background: 'none', border: 0, color: '#a5b4fc', cursor: 'pointer', padding: 0 }} aria-label={`remove ${m}`}>×</button>
+                <button onClick={() => toggle(m)} style={{ background: 'none', border: 0, color: 'var(--accent-text)', cursor: 'pointer', padding: 0 }} aria-label={`remove ${m}`}>×</button>
               </span>
             ))}
           </div>
         )}
         {available.length > 0 && (
-          <div style={{ border: '1px solid #1f2937', borderRadius: 8, padding: 8 }}>
+          <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 8 }}>
             <div style={{ display: 'flex', gap: 8, marginBottom: 6 }}>
               <Input placeholder="filter models" value={filter} onChange={(e) => setFilter(e.target.value)} style={{ flex: 1 }} />
               <Button variant="ghost" onClick={() => setModels([...new Set([...selected, ...shown])])}>Select shown</Button>
@@ -182,7 +182,7 @@ function ChatProviderForm(props: { initial: Draft; isNew: boolean; onSave: (d: D
             </div>
             <div style={{ maxHeight: 220, overflowY: 'auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 2 }}>
               {shown.map((m) => (
-                <label key={m} style={{ fontSize: 13, color: '#cbd5e1', display: 'flex', gap: 6, alignItems: 'center', padding: '2px 4px' }}>
+                <label key={m} style={{ fontSize: 13, color: 'var(--text-2)', display: 'flex', gap: 6, alignItems: 'center', padding: '2px 4px' }}>
                   <input type="checkbox" checked={selected.includes(m)} onChange={() => toggle(m)} /> {m}
                 </label>
               ))}
@@ -270,17 +270,17 @@ export function ChatProviders({ onChanged }: { onChanged?: (list: ChatProviderRo
       }
     >
       {editing && <ChatProviderForm key={editing.id} initial={editing} isNew={isNew} onSave={saveDraft} onCancel={() => setEditing(null)} />}
-      {!list.length && !editing && <div style={{ fontSize: 13, color: '#6b7280' }}>No chat provider yet. Add one with your endpoint, key and models.</div>}
+      {!list.length && !editing && <div style={{ fontSize: 13, color: 'var(--faint)' }}>No chat provider yet. Add one with your endpoint, key and models.</div>}
       {list.map((p) => (
-        <div key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: '1px solid #1f2937', opacity: p.enabled ? 1 : 0.55 }}>
+        <div key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: '1px solid var(--border)', opacity: p.enabled ? 1 : 0.55 }}>
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ color: '#e5e7eb', fontWeight: 600 }}>{p.name}</div>
+            <div style={{ color: 'var(--text)', fontWeight: 600 }}>{p.name}</div>
             <div style={muted}>
               {formatLabel(chatFormatOf(p.provider))} · {hostOf(p.baseUrl) || 'no Base URL'} · {modelsOf(p).length} model{modelsOf(p).length === 1 ? '' : 's'} · {p.hasKey ? 'key saved' : <span style={{ color: bad }}>no key</span>}
             </div>
             {modelsOf(p).length > 0 && <div style={{ ...muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{modelsOf(p).join(', ')}</div>}
           </div>
-          <label style={{ fontSize: 13, color: '#cbd5e1', display: 'flex', gap: 4, alignItems: 'center' }}>
+          <label style={{ fontSize: 13, color: 'var(--text-2)', display: 'flex', gap: 4, alignItems: 'center' }}>
             <input type="checkbox" checked={p.enabled} onChange={() => toggleEnabled(p)} /> Enabled
           </label>
           <Button variant="ghost" disabled={!!editing} onClick={() => { setIsNew(false); setMsg(''); setEditing({ ...p, models: modelsOf(p) }); }}>Edit</Button>

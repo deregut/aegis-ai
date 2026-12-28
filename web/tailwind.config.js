@@ -4,10 +4,10 @@ export default {
   theme: {
     extend: {
       colors: {
-        bg: '#0b0f1a',
-        panel: '#111827',
-        border: '#1f2937',
-        accent: '#6366f1',
+        bg: 'var(--bg)',
+        panel: 'var(--panel)',
+        border: 'var(--border)',
+        accent: 'var(--accent)',
       },
     },
   },

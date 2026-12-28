@@ -396,3 +396,31 @@ CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at)
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(project_id, path);
 CREATE INDEX IF NOT EXISTS idx_folders_path ON folders(project_id, path);
 CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(status, lease_expires_at);
+
+-- per-conversation system prompt and pinned conversations
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS system_prompt text NOT NULL DEFAULT '';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned boolean NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_conversations_list ON conversations(pinned DESC, updated_at DESC);
+
+-- prompt library
+CREATE TABLE IF NOT EXISTS prompts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  title text NOT NULL,
+  content text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- MCP OAuth 2.1: auth mode per server, tokens in the Secrets Vault, pending authorization requests
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS auth_type text NOT NULL DEFAULT 'token';
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS oauth_secret_id uuid;
+CREATE TABLE IF NOT EXISTS mcp_oauth_states (
+  state text PRIMARY KEY,
+  server_id uuid NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+  ciphertext text NOT NULL,
+  iv text NOT NULL,
+  auth_tag text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_oauth_states_exp ON mcp_oauth_states(expires_at);

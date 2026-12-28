@@ -21,12 +21,13 @@ import './tools/code.js';
 import './tools/misc.js';
 import './tools/agent.js';
 import './mcp/client.js'; // remote MCP tools provider
+import { mcpOAuthCallback } from './mcp/oauth-callback.js';
 
 import { VERSION } from './routes/version.js';
 export { VERSION };
 
 /** Paths under /api that never require a session. */
-const PUBLIC_PATHS = new Set(['/api/health', '/api/auth/login', '/api/auth/logout', '/api/cron']);
+const PUBLIC_PATHS = new Set(['/api/health', '/api/auth/login', '/api/auth/logout', '/api/cron', '/api/mcp/oauth/callback']);
 
 /**
  * Build the Hono app with all API routes. Runtime-agnostic: no Node-only code,
@@ -84,6 +85,8 @@ export function createApp(): Hono {
   app.post('/api/cron', cronHandler);
 
   app.route('/api/auth', publicAuthRoutes);
+  // OAuth redirect back from an MCP server's authorization server (state-checked, no session).
+  app.get('/api/mcp/oauth/callback', mcpOAuthCallback);
 
   // everything else under /api requires a session cookie or an API token
   app.use('/api/*', async (c, next) => (PUBLIC_PATHS.has(c.req.path) ? next() : requireAuth(c, next)));

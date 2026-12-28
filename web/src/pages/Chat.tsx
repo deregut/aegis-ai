@@ -9,8 +9,10 @@ import { iconBtn } from '../components/Layout';
 import MdInner from '../components/MdInner';
 import { ToolCard, type ToolCallState } from '../components/ToolCard';
 import { ApprovalItem, type Approval } from '../components/Approvals';
+import { chainTo, childrenOf, newestLeaf, toolResultParent } from '../lib/chain';
+import PromptLibrary from '../components/PromptLibrary';
 
-interface Conv { id: string; title: string; projectId?: string | null; updatedAt?: string }
+interface Conv { id: string; title: string; projectId?: string | null; updatedAt?: string; pinned?: boolean; systemPrompt?: string }
 interface Msg {
   id: string;
   parentId: string | null;
@@ -29,44 +31,6 @@ interface Att { fileId: string; name: string; mime: string; size: number; path?:
 interface Pending { key: string; name: string; mime: string; size: number; fileId?: string; error?: string }
 interface Project { id: string; name: string; defaultModel?: string | null; permissionMode?: string }
 interface Agent { id: string; name: string; enabled?: boolean; model?: string | null; permissionMode?: string }
-
-/** children by parent, newest last */
-function childrenOf(all: Msg[]) {
-  const map = new Map<string | null, Msg[]>();
-  for (const m of all) {
-    const k = m.parentId ?? null;
-    if (!map.has(k)) map.set(k, []);
-    map.get(k)!.push(m);
-  }
-  for (const list of map.values()) list.sort((a, b) => a.orderNum - b.orderNum);
-  return map;
-}
-
-/** Follow the newest child until a leaf. */
-function newestLeaf(id: string, kids: Map<string | null, Msg[]>): string {
-  let cur = id;
-  const seen = new Set<string>();
-  for (;;) {
-    if (seen.has(cur)) return cur;
-    seen.add(cur);
-    const next = kids.get(cur);
-    if (!next?.length) return cur;
-    cur = next[next.length - 1].id;
-  }
-}
-
-function chainTo(leaf: string | null, all: Msg[]): Msg[] {
-  const byId = new Map(all.map((m) => [m.id, m]));
-  const out: Msg[] = [];
-  const seen = new Set<string>();
-  let cur = leaf ? byId.get(leaf) : undefined;
-  while (cur && !seen.has(cur.id)) {
-    seen.add(cur.id);
-    out.push(cur);
-    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
-  }
-  return out.reverse();
-}
 
 export default function ChatPage() {
   const { conversationId: routeId } = useParams();
@@ -101,6 +65,11 @@ export default function ChatPage() {
   const [agentId, setAgentId] = useState('');
   const [newProjectId, setNewProjectId] = useState('');
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [sysPrompt, setSysPrompt] = useState('');
+  const [sysMsg, setSysMsg] = useState('');
+  const [promptsOpen, setPromptsOpen] = useState(false);
+  const [importMsg, setImportMsg] = useState('');
+  const importRef = useRef<HTMLInputElement>(null);
   const [toolState, setToolState] = useState<Record<string, ToolCallState['status']>>({});
   const abortRef = useRef<AbortController | null>(null);
   const stoppedRef = useRef(false);
@@ -177,7 +146,7 @@ export default function ChatPage() {
 
   const ensureConversation = async (): Promise<string> => {
     if (routeId) return routeId;
-    const c = await api<Conv>('/conversations', { method: 'POST', body: JSON.stringify({ projectId: newProjectId || null }) });
+    const c = await api<Conv>('/conversations', { method: 'POST', body: JSON.stringify({ projectId: newProjectId || null, ...(sysPrompt.trim() ? { systemPrompt: sysPrompt } : {}) }) });
     setConvos((p) => [c, ...p]);
     freshConvRef.current = c.id;
     nav(`/chat/${c.id}`, { replace: true });
@@ -195,6 +164,8 @@ export default function ChatPage() {
     stoppedRef.current = false;
     let current: string | null = null;
     let finalLeaf: string | null = null;
+    /** newest message of this turn: what the next tool result hangs off when the server doesn't say */
+    let streamLeaf: string | null = null;
     const patch = (id: string, f: (m: Msg) => Msg) => setAll((p) => p.map((m) => (m.id === id ? f(m) : m)));
     try {
       const res = await fetch(apiUrl(path), {
@@ -213,9 +184,11 @@ export default function ChatPage() {
           case 'user_message':
             setAll((p) => [...p.filter((m) => !m.id.startsWith('tmp-')), { id: ev.id, parentId: ev.parentId ?? null, role: 'user', content: ev.content, attachments: ev.attachments ?? null, orderNum: Number.MAX_SAFE_INTEGER - 3 }]);
             setLeaf(ev.id);
+            streamLeaf = ev.id;
             break;
           case 'assistant_start':
             current = ev.id;
+            streamLeaf = ev.id;
             setAll((p) => [...p, { id: ev.id, parentId: ev.parentId, role: 'assistant', content: '', reasoning: '', toolCalls: [], orderNum: Number.MAX_SAFE_INTEGER - 2 }]);
             setLeaf(ev.id);
             break;
@@ -235,10 +208,15 @@ export default function ChatPage() {
           case 'tool_start':
             setToolState((s) => ({ ...s, [ev.toolCallId]: 'running' }));
             break;
-          case 'tool_result':
+          case 'tool_result': {
             setToolState((s) => ({ ...s, [ev.toolCallId]: ev.ok ? 'done' : 'error' }));
-            setAll((p) => [...p, { id: ev.messageId, parentId: null, role: 'tool', content: ev.content, toolCallId: ev.toolCallId, toolName: ev.name, orderNum: Number.MAX_SAFE_INTEGER - 1 }]);
+            // Keep the tool row on the branch (assistant → tool → next assistant), or
+            // chainTo() would stop at it and hide the history until the turn ends.
+            const parentId = toolResultParent(ev, streamLeaf ?? current);
+            streamLeaf = ev.messageId;
+            setAll((p) => [...p, { id: ev.messageId, parentId, role: 'tool', content: ev.content, toolCallId: ev.toolCallId, toolName: ev.name, orderNum: Number.MAX_SAFE_INTEGER - 1 }]);
             break;
+          }
           case 'notice':
             setNotice(ev.message);
             break;
@@ -369,12 +347,58 @@ export default function ChatPage() {
   };
 
   const current = convos.find((c) => c.id === routeId);
+  useEffect(() => {
+    setSysMsg('');
+    setSysPrompt(routeId ? (convos.find((c) => c.id === routeId)?.systemPrompt ?? '') : '');
+    // only when switching chats (or once the chat list has it), not on every list refresh
+  }, [routeId, !!current]);
   const currentProject = current?.projectId ? projects.find((p) => p.id === current.projectId)?.name : null;
   const rename = async (c: Conv) => {
     const title = prompt('Rename chat', c.title)?.trim();
     if (!title || title === c.title) return;
     await api(`/conversations/${c.id}`, { method: 'PATCH', body: JSON.stringify({ title }) });
     refreshConvos();
+  };
+  const togglePin = async (c: Conv) => {
+    await api(`/conversations/${c.id}`, { method: 'PATCH', body: JSON.stringify({ pinned: !c.pinned }) });
+    refreshConvos();
+    if (q.trim()) setHits((h) => h?.map((x) => (x.id === c.id ? { ...x, pinned: !c.pinned } : x)) ?? null);
+  };
+  const saveSysPrompt = async () => {
+    setSysMsg('');
+    if (!routeId) return;
+    try {
+      await api(`/conversations/${routeId}`, { method: 'PATCH', body: JSON.stringify({ systemPrompt: sysPrompt }) });
+      setSysMsg(t('chat.systemPromptSaved'));
+      refreshConvos();
+    } catch (e: any) {
+      setSysMsg(e.message ?? String(e));
+    }
+  };
+  const importFiles = async (files: FileList) => {
+    setImportMsg('');
+    let count = 0;
+    let last: Conv | undefined;
+    try {
+      for (const f of Array.from(files)) {
+        const r = await api<{ imported: number; conversations: Conv[] }>('/conversations/import', {
+          method: 'POST',
+          body: JSON.stringify({ content: await f.text(), filename: f.name, projectId: newProjectId || null }),
+        });
+        count += r.imported;
+        last = r.conversations[r.conversations.length - 1] ?? last;
+      }
+      setImportMsg(t('chat.imported', { n: count }));
+      await refreshConvos();
+      if (last) pick(`/chat/${last.id}`);
+    } catch (e: any) {
+      setImportMsg(e.message ?? String(e));
+    }
+  };
+  const insertPrompt = (text: string) => {
+    setInput((cur) => (cur.trim() ? `${cur.replace(/\s+$/, '')}\n\n${text}` : text));
+    setPromptsOpen(false);
+    inputRef.current?.focus();
   };
   // waiting for the first token of the answer
   const lastMsg = visible[visible.length - 1];
@@ -395,33 +419,37 @@ export default function ChatPage() {
         <aside
           style={{
             width: 260,
-            borderRight: '1px solid #1f2937',
+            borderRight: '1px solid var(--border)',
             paddingRight: 12,
             overflowY: 'auto',
             flexShrink: 0,
-            ...(mobile ? { position: 'fixed', top: 0, bottom: 0, left: 0, zIndex: 40, width: '82vw', maxWidth: 320, background: '#0b1220', padding: 12, boxShadow: '0 0 40px rgba(0,0,0,0.6)' } : {}),
+            ...(mobile ? { position: 'fixed', top: 0, bottom: 0, left: 0, zIndex: 40, width: '82vw', maxWidth: 320, background: 'var(--bg-drawer)', padding: 12, boxShadow: '0 0 40px rgba(0,0,0,0.6)' } : {}),
           }}
         >
           <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
             <Button onClick={() => pick('/chat')} style={{ flex: 1 }}>+ {t('chat.newConversation')}</Button>
+            <input ref={importRef} type="file" accept=".json,.md,.markdown,application/json,text/markdown" multiple hidden onChange={(e) => { if (e.target.files?.length) importFiles(e.target.files); e.target.value = ''; }} />
+            <button onClick={() => importRef.current?.click()} style={iconBtn} title={t('chat.importTitle')} aria-label={t('chat.importTitle')}>{t('chat.import')}</button>
             <button onClick={() => setListOpen(false)} style={iconBtn} title="Hide chats" aria-label="Hide chats">{mobile ? '✕' : '«'}</button>
           </div>
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search chats…" style={{ width: '100%', boxSizing: 'border-box', background: '#111827', border: '1px solid #1f2937', borderRadius: 8, color: '#e5e7eb', padding: '7px 10px', fontSize: 13, marginBottom: 8, outline: 'none' }} />
-          {!shown.length && <div style={{ fontSize: 13, color: '#6b7280', padding: '4px 10px' }}>{q ? 'No chats match.' : 'Your chats will appear here.'}</div>}
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search chats…" style={{ width: '100%', boxSizing: 'border-box', background: 'var(--panel)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text)', padding: '7px 10px', fontSize: 13, marginBottom: 8, outline: 'none' }} />
+          {importMsg && <div style={{ fontSize: 12, color: 'var(--accent-text)', padding: '0 4px 8px' }}>{importMsg}</div>}
+          {!shown.length && <div style={{ fontSize: 13, color: 'var(--faint)', padding: '4px 10px' }}>{q ? 'No chats match.' : 'Your chats will appear here.'}</div>}
           {shown.map((c) => (
             <div
               key={c.id}
               className="conv-item"
               onClick={() => pick(`/chat/${c.id}`)}
-              style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '8px 10px', borderRadius: 8, cursor: 'pointer', background: c.id === routeId ? '#1f2937' : 'transparent', marginBottom: 2, fontSize: 13, color: '#d1d5db' }}
+              style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '8px 10px', borderRadius: 8, cursor: 'pointer', background: c.id === routeId ? 'var(--border)' : 'transparent', marginBottom: 2, fontSize: 13, color: 'var(--text-2b)' }}
             >
               <span style={{ flex: 1, minWidth: 0 }}>
-                <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
-                <span style={{ display: 'block', fontSize: 11, color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.pinned && <span title={t('chat.pinned')} aria-label={t('chat.pinned')}>📌 </span>}{c.title}</span>
+                <span style={{ display: 'block', fontSize: 11, color: 'var(--faint)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {c.projectId ? `${projects.find((p) => p.id === c.projectId)?.name ?? 'project'} · ` : ''}
                   {c.updatedAt ? when(c.updatedAt) : ''}
                 </span>
               </span>
+              <button className="conv-act" title={c.pinned ? t('chat.unpin') : t('chat.pin')} aria-label={c.pinned ? t('chat.unpin') : t('chat.pin')} onClick={(e) => { e.stopPropagation(); togglePin(c); }} style={{ ...smallBtn, opacity: c.pinned ? 1 : undefined }}>{c.pinned ? '◆' : '◇'}</button>
               <button className="conv-act" title="Rename" onClick={(e) => { e.stopPropagation(); rename(c); }} style={smallBtn}>✎</button>
               <button className="conv-act" title="Delete" onClick={(e) => { e.stopPropagation(); removeConv(c.id); }} style={smallBtn}>✕</button>
             </div>
@@ -431,15 +459,16 @@ export default function ChatPage() {
 
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
         {/* header: chat title + compact controls */}
-        <div style={{ display: 'flex', gap: 8, paddingBottom: 8, borderBottom: '1px solid #1f2937', flexWrap: 'wrap', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 8, paddingBottom: 8, borderBottom: '1px solid var(--border)', flexWrap: 'wrap', alignItems: 'center' }}>
           {!listOpen && <button onClick={() => setListOpen(true)} style={iconBtn} title="Show chats" aria-label="Show chats">Chats</button>}
           <div style={{ flex: '1 1 160px', minWidth: 0 }}>
-            <div style={{ fontWeight: 600, color: '#f1f5f9', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{current?.title ?? 'New chat'}</div>
-            <div style={{ fontSize: 12, color: '#6b7280' }}>
+            <div style={{ fontWeight: 600, color: 'var(--text-strong)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{current?.title ?? 'New chat'}</div>
+            <div style={{ fontSize: 12, color: 'var(--faint)' }}>
               {(current ? currentProject : projects.find((p) => p.id === newProjectId)?.name) ? `Project: ${current ? currentProject : projects.find((p) => p.id === newProjectId)?.name}` : 'General'}
               {activeAgent ? ` · ${activeAgent.name}` : ''}
               {shownModel ? ` · ${shownModel}` : ''}
               {` · ${MODE_NAME[shownMode] ?? shownMode}`}
+              {(routeId ? current?.systemPrompt?.trim() : sysPrompt.trim()) ? ` · ${t('chat.systemPromptActive')}` : ''}
             </div>
           </div>
           <button onClick={() => setOptsOpen(!optsOpen)} style={iconBtn} title="Model, agent and permissions">{optsOpen ? 'Done' : 'Options'}</button>
@@ -448,7 +477,7 @@ export default function ChatPage() {
           )}
         </div>
         {optsOpen && (
-          <div style={{ display: 'flex', gap: 8, padding: '10px 0', flexWrap: 'wrap', alignItems: 'center', borderBottom: '1px solid #1f2937' }}>
+          <div style={{ display: 'flex', gap: 8, padding: '10px 0', flexWrap: 'wrap', alignItems: 'center', borderBottom: '1px solid var(--border)' }}>
             {!routeId && (
               <Select value={newProjectId} onChange={(e) => setNewProjectId(e.target.value)} style={sel} title="Project for the new chat">
                 <option value="">General (no project)</option>
@@ -478,6 +507,15 @@ export default function ChatPage() {
               </Select>
             )}
             {routeId && mobile && <Button variant="ghost" onClick={() => apiDownload(`/conversations/${routeId}/export${leaf ? `?leaf=${leaf}` : ''}`)}>{t('chat.exportMarkdown')}</Button>}
+            <label style={{ flex: '1 1 100%', display: 'grid', gap: 4, fontSize: 12, color: 'var(--muted)' }}>
+              {t('chat.systemPrompt')}
+              <Textarea value={sysPrompt} onChange={(e) => { setSysPrompt(e.target.value); setSysMsg(''); }} placeholder={t('chat.systemPromptPlaceholder')} maxLength={20000} style={{ minHeight: 60 }} />
+              <span style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span style={{ flex: 1, color: 'var(--faint)' }}>{t('chat.systemPromptHint')}</span>
+                {sysMsg && <span style={{ color: sysMsg === t('chat.systemPromptSaved') ? 'var(--ok)' : 'var(--danger)' }}>{sysMsg}</span>}
+                {routeId && <Button variant="ghost" onClick={saveSysPrompt} disabled={sysPrompt === (current?.systemPrompt ?? '')} style={{ padding: '4px 12px', fontSize: 12 }}>{t('common.save')}</Button>}
+              </span>
+            </label>
           </div>
         )}
 
@@ -485,15 +523,15 @@ export default function ChatPage() {
         <div style={{ flex: 1, overflowY: 'auto', padding: '16px 4px' }}>
           <div style={{ maxWidth: 820, margin: '0 auto' }}>
             {!visible.length && !streaming && (
-              <div style={{ color: '#6b7280', textAlign: 'center', marginTop: 60, lineHeight: 1.7 }}>
+              <div style={{ color: 'var(--faint)', textAlign: 'center', marginTop: 60, lineHeight: 1.7 }}>
                 {modelOptions.length ? (
                   <>
-                    <div style={{ fontSize: 20, color: '#e5e7eb', marginBottom: 6 }}>What can I help with?</div>
+                    <div style={{ fontSize: 20, color: 'var(--text)', marginBottom: 6 }}>What can I help with?</div>
                     {routeId ? 'This chat is empty.' : 'Ask anything. Use Options to pick a model, an agent or a project.'}
                   </>
                 ) : (
                   <>
-                    No chat model is set up yet. <Link to="/settings" style={{ color: '#a5b4fc' }}>Add a provider in Settings</Link> with your endpoint, API key and models, then come back.
+                    No chat model is set up yet. <Link to="/settings" style={{ color: 'var(--accent-text)' }}>Add a provider in Settings</Link> with your endpoint, API key and models, then come back.
                   </>
                 )}
               </div>
@@ -517,15 +555,15 @@ export default function ChatPage() {
               );
             })}
             {waiting && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#94a3b8', fontSize: 13, margin: '4px 0 14px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--muted-2)', fontSize: 13, margin: '4px 0 14px' }}>
                 <span className="typing"><i /><i /><i /></span> {t('chat.thinking')}
               </div>
             )}
             {approvals.map((a) => (
               <ApprovalItem key={a.id} a={a} onDone={() => setApprovals((p) => p.filter((x) => x.id !== a.id))} />
             ))}
-            {notice && <div style={{ color: '#fbbf24', fontSize: 13, margin: '8px 0' }}>{notice}</div>}
-            {error && <div style={{ color: '#fca5a5', background: '#2a1215', border: '1px solid #7f1d1d', borderRadius: 8, padding: '8px 12px', fontSize: 13, margin: '8px 0' }}>{error}</div>}
+            {notice && <div style={{ color: 'var(--warn)', fontSize: 13, margin: '8px 0' }}>{notice}</div>}
+            {error && <div style={{ color: 'var(--danger-text)', background: 'var(--danger-bg)', border: '1px solid var(--danger-border)', borderRadius: 8, padding: '8px 12px', fontSize: 13, margin: '8px 0' }}>{error}</div>}
             <div ref={bottomRef} />
           </div>
         </div>
@@ -537,10 +575,11 @@ export default function ChatPage() {
           onDragLeave={() => setDragOver(false)}
           onDrop={(e) => { e.preventDefault(); setDragOver(false); if (e.dataTransfer.files.length) attach(e.dataTransfer.files); }}
         >
+          {promptsOpen && <PromptLibrary current={input} onInsert={insertPrompt} onClose={() => setPromptsOpen(false)} />}
           {pending.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
               {pending.map((p) => (
-                <span key={p.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, background: '#1f2937', border: `1px solid ${p.error ? '#7f1d1d' : '#334155'}`, borderRadius: 8, padding: '4px 8px', color: p.error ? '#fca5a5' : '#cbd5e1', maxWidth: 260 }}>
+                <span key={p.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, background: 'var(--border)', border: `1px solid ${p.error ? 'var(--danger-border)' : 'var(--border-3)'}`, borderRadius: 8, padding: '4px 8px', color: p.error ? 'var(--danger-text)' : 'var(--text-2)', maxWidth: 260 }}>
                   {p.fileId && p.mime.startsWith('image/') ? <img src={apiUrl(`/files/${p.fileId}/content`)} alt="" style={{ width: 22, height: 22, objectFit: 'cover', borderRadius: 4 }} /> : <span>{p.error ? '⚠' : p.fileId ? '📄' : '…'}</span>}
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={p.error}>{p.error ? `${p.name}: ${p.error}` : p.name}</span>
                   <button onClick={() => setPending((x) => x.filter((y) => y.key !== p.key))} style={smallBtn} title="Remove">✕</button>
@@ -548,9 +587,10 @@ export default function ChatPage() {
               ))}
             </div>
           )}
-          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', background: '#111827', border: `1px solid ${dragOver ? '#6366f1' : '#1f2937'}`, borderRadius: 14, padding: 8 }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', background: 'var(--panel)', border: `1px solid ${dragOver ? 'var(--accent)' : 'var(--border)'}`, borderRadius: 14, padding: 8 }}>
             <input ref={fileInputRef} type="file" multiple hidden onChange={(e) => { if (e.target.files?.length) attach(e.target.files); e.target.value = ''; }} />
             <button onClick={() => fileInputRef.current?.click()} title="Attach files or images" aria-label="Attach files" style={{ ...iconBtn, border: 'none', fontSize: 18, padding: '6px 8px' }}>📎</button>
+            <button onClick={() => setPromptsOpen(!promptsOpen)} title={t('prompts.title')} aria-label={t('prompts.title')} aria-expanded={promptsOpen} style={{ ...iconBtn, border: 'none', fontSize: 13, padding: '8px 6px' }}>{t('prompts.library')}</button>
             <textarea
               ref={inputRef}
               value={input}
@@ -567,7 +607,7 @@ export default function ChatPage() {
                   send();
                 }
               }}
-              style={{ flex: 1, resize: 'none', background: 'transparent', border: 'none', outline: 'none', color: '#e5e7eb', fontSize: 15, lineHeight: 1.5, padding: '6px 8px', maxHeight: 220, fontFamily: 'inherit' }}
+              style={{ flex: 1, resize: 'none', background: 'transparent', border: 'none', outline: 'none', color: 'var(--text)', fontSize: 15, lineHeight: 1.5, padding: '6px 8px', maxHeight: 220, fontFamily: 'inherit' }}
             />
             {streaming ? (
               <Button variant="danger" onClick={stop}>{t('chat.stop')}</Button>
@@ -575,7 +615,7 @@ export default function ChatPage() {
               <Button onClick={send} disabled={(!input.trim() && !pending.some((p) => p.fileId)) || pending.some((p) => !p.fileId && !p.error)}>{t('chat.send')}</Button>
             )}
           </div>
-          {!mobile && <div style={{ fontSize: 11, color: '#475569', textAlign: 'center', padding: '6px 0 2px' }}>Enter to send · Shift+Enter for a new line · paste or drop images and files to attach</div>}
+          {!mobile && <div style={{ fontSize: 11, color: 'var(--fainter)', textAlign: 'center', padding: '6px 0 2px' }}>Enter to send · Shift+Enter for a new line · paste or drop images and files to attach</div>}
         </div>
         {preview && <FilePreview file={{ id: preview.fileId, name: preview.name, mime: preview.mime, size: preview.size }} onClose={() => setPreview(null)} onDownload={async () => { const { url } = await api<{ url: string }>(`/files/${preview.fileId}/download`); window.open(url, '_blank', 'noopener'); }} />}
       </div>
@@ -592,7 +632,7 @@ function when(iso: string): string {
   return d.toLocaleDateString();
 }
 
-const smallBtn: React.CSSProperties = { background: 'none', border: 'none', color: '#6b7280', cursor: 'pointer', padding: '2px 4px', fontSize: 12 };
+const smallBtn: React.CSSProperties = { background: 'none', border: 'none', color: 'var(--faint)', cursor: 'pointer', padding: '2px 4px', fontSize: 12 };
 
 function MessageRow(props: {
   m: Msg;
@@ -614,7 +654,7 @@ function MessageRow(props: {
   const [draft, setDraft] = useState(m.content);
   const switcher =
     props.siblings.count > 1 ? (
-      <span style={{ fontSize: 12, color: '#6b7280', display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+      <span style={{ fontSize: 12, color: 'var(--faint)', display: 'inline-flex', gap: 4, alignItems: 'center' }}>
         <button onClick={props.onPrev} disabled={props.siblings.index <= 0} style={linkBtn}>‹</button>
         {props.siblings.index + 1}/{props.siblings.count}
         <button onClick={props.onNext} disabled={props.siblings.index >= props.siblings.count - 1} style={linkBtn}>›</button>
@@ -638,14 +678,14 @@ function MessageRow(props: {
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center', marginBottom: 6, maxWidth: '85%' }}>
               {m.attachments.map((a) =>
                 a.mime.startsWith('image/') ? (
-                  <img key={a.fileId} src={apiUrl(`/files/${a.fileId}/content`)} alt={a.name} onClick={() => props.onOpenAttachment?.(a)} style={{ width: 120, height: 90, objectFit: 'cover', borderRadius: 10, cursor: 'pointer', border: '1px solid #334155' }} />
+                  <img key={a.fileId} src={apiUrl(`/files/${a.fileId}/content`)} alt={a.name} onClick={() => props.onOpenAttachment?.(a)} style={{ width: 120, height: 90, objectFit: 'cover', borderRadius: 10, cursor: 'pointer', border: '1px solid var(--border-3)' }} />
                 ) : (
-                  <span key={a.fileId} onClick={() => props.onOpenAttachment?.(a)} style={{ cursor: 'pointer', fontSize: 12, background: '#1f2937', border: '1px solid #334155', borderRadius: 8, padding: '6px 10px', color: '#cbd5e1' }}>📄 {a.name}</span>
+                  <span key={a.fileId} onClick={() => props.onOpenAttachment?.(a)} style={{ cursor: 'pointer', fontSize: 12, background: 'var(--border)', border: '1px solid var(--border-3)', borderRadius: 8, padding: '6px 10px', color: 'var(--text-2)' }}>📄 {a.name}</span>
                 ),
               )}
             </div>
           )}
-          {m.content && m.content !== '(see attachments)' && <div style={{ background: '#312e81', color: '#eef2ff', borderRadius: '16px 16px 4px 16px', padding: '10px 14px', maxWidth: '85%', fontSize: 15, lineHeight: 1.55, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{m.content}</div>}
+          {m.content && m.content !== '(see attachments)' && <div style={{ background: 'var(--bubble-bg)', color: 'var(--bubble-text)', borderRadius: '16px 16px 4px 16px', padding: '10px 14px', maxWidth: '85%', fontSize: 15, lineHeight: 1.55, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{m.content}</div>}
           </>
         )}
         <div className="msg-actions" style={{ display: 'flex', gap: 10, marginTop: 4 }}>
@@ -657,18 +697,18 @@ function MessageRow(props: {
   }
   return (
     <div className="msg" style={{ marginBottom: 22, marginTop: props.continued ? -14 : 0, display: 'flex', gap: 10 }}>
-      <div style={{ visibility: props.continued ? 'hidden' : 'visible', width: 28, height: 28, borderRadius: 8, background: '#1e1b4b', color: '#a5b4fc', fontSize: 12, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, marginTop: 2 }}>
+      <div style={{ visibility: props.continued ? 'hidden' : 'visible', width: 28, height: 28, borderRadius: 8, background: 'var(--chip-bg)', color: 'var(--accent-text)', fontSize: 12, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, marginTop: 2 }}>
         {(props.label ?? 'AI').slice(0, 2).toUpperCase()}
       </div>
       <div style={{ flex: 1, minWidth: 0 }}>
-      {!props.continued && <div style={{ fontSize: 12, color: '#64748b', marginBottom: 2 }}>{props.label ?? 'Assistant'}</div>}
+      {!props.continued && <div style={{ fontSize: 12, color: 'var(--faint-2)', marginBottom: 2 }}>{props.label ?? 'Assistant'}</div>}
       {m.reasoning ? (
         <button onClick={() => setShowReasoning(!showReasoning)} style={{ ...linkBtn, fontSize: 12 }}>
           {t('chat.reasoning')} {showReasoning ? '▴' : '▾'}
         </button>
       ) : null}
       {showReasoning && m.reasoning && (
-        <div style={{ background: '#0c1422', borderLeft: '2px solid #475569', padding: '8px 12px', color: '#94a3b8', fontSize: 13, margin: '6px 0', whiteSpace: 'pre-wrap' }}>{m.reasoning}</div>
+        <div style={{ background: 'var(--panel-3)', borderLeft: '2px solid var(--fainter)', padding: '8px 12px', color: 'var(--muted-2)', fontSize: 13, margin: '6px 0', whiteSpace: 'pre-wrap' }}>{m.reasoning}</div>
       )}
       {m.toolCalls?.map((tc) => {
         const result = props.toolResults.get(tc.id);
@@ -676,7 +716,7 @@ function MessageRow(props: {
         return <ToolCard key={tc.id} call={{ id: tc.id, name: tc.name, arguments: tc.arguments, status, result: result?.content }} />;
       })}
       {m.content && (
-        <div className="markdown-body" style={{ color: '#e5e7eb', fontSize: 15 }}>
+        <div className="markdown-body" style={{ color: 'var(--text)', fontSize: 15 }}>
           <MdInner>{m.content}</MdInner>
         </div>
       )}
@@ -696,10 +736,10 @@ function UsageLine({ u }: { u: Usage }) {
   const total = (u.promptTokens ?? 0) + (u.completionTokens ?? 0);
   const cost = u.costUsd == null ? null : u.costUsd < 1 ? `$${u.costUsd.toFixed(4)}` : `$${u.costUsd.toFixed(2)}`;
   return (
-    <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }} title={cost == null ? 'No price set for this model. Set one under Usage → Model prices.' : 'Estimated from the model prices under Usage.'}>
+    <div style={{ fontSize: 12, color: 'var(--faint-2)', marginTop: 4 }} title={cost == null ? 'No price set for this model. Set one under Usage → Model prices.' : 'Estimated from the model prices under Usage.'}>
       {total.toLocaleString()} tokens ({(u.promptTokens ?? 0).toLocaleString()} in · {(u.completionTokens ?? 0).toLocaleString()} out) · {cost ?? 'no price set'}
     </div>
   );
 }
 
-const linkBtn: React.CSSProperties = { background: 'transparent', border: 'none', color: '#6b7280', cursor: 'pointer', padding: 0, fontSize: 12 };
+const linkBtn: React.CSSProperties = { background: 'transparent', border: 'none', color: 'var(--faint)', cursor: 'pointer', padding: 0, fontSize: 12 };

@@ -53,7 +53,7 @@ export default function ToolsPage() {
       <PageHeader title="Tools">
         Everything the assistant and agents can do. Permission modes: <b>Read-only</b> only offers tools that never change anything. <b>Smart</b> runs everyday work (reading, searching, writing files in the chat's own project, memory, code) without asking, and asks you only before risky actions. <b>Full access</b> never asks. Override any tool here: always run it, always ask, or switch it off. Each agent can also be limited to a subset of tools on the Agents page.
       </PageHeader>
-      {err && <div style={{ color: '#f87171', fontSize: 13, marginBottom: 8 }}>{err}</div>}
+      {err && <div style={{ color: 'var(--danger)', fontSize: 13, marginBottom: 8 }}>{err}</div>}
       {!tools.length && <Empty>Loading tools…</Empty>}
       {groups.map(([title, list]) =>
         list.length ? (
@@ -61,15 +61,15 @@ export default function ToolsPage() {
             {list.map((t, i) => {
               const effective = t.policy === 'off' ? 'Switched off' : t.policy === 'auto' ? 'Runs automatically' : t.policy === 'ask' ? 'Asks you first' : SMART[t.smart];
               return (
-                <div key={t.name} style={{ display: 'flex', gap: 12, alignItems: 'flex-start', padding: '10px 0', borderTop: i ? '1px solid #1f2937' : 'none', flexWrap: 'wrap' }}>
+                <div key={t.name} style={{ display: 'flex', gap: 12, alignItems: 'flex-start', padding: '10px 0', borderTop: i ? '1px solid var(--border)' : 'none', flexWrap: 'wrap' }}>
                   <div style={{ flex: '1 1 320px', minWidth: 0 }}>
-                    <div style={{ fontFamily: 'ui-monospace, monospace', fontSize: 13, color: '#e5e7eb' }}>{t.name}</div>
-                    <div style={{ fontSize: 13, color: '#94a3b8', marginTop: 2 }}>{t.description}</div>
-                    {t.smart === 'depends' && t.policy === 'default' && DEPENDS_NOTE[t.name] && <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>{DEPENDS_NOTE[t.name]}</div>}
+                    <div style={{ fontFamily: 'ui-monospace, monospace', fontSize: 13, color: 'var(--text)' }}>{t.name}</div>
+                    <div style={{ fontSize: 13, color: 'var(--muted-2)', marginTop: 2 }}>{t.description}</div>
+                    {t.smart === 'depends' && t.policy === 'default' && DEPENDS_NOTE[t.name] && <div style={{ fontSize: 12, color: 'var(--faint-2)', marginTop: 2 }}>{DEPENDS_NOTE[t.name]}</div>}
                   </div>
-                  <div style={{ width: 220, fontSize: 12, color: '#94a3b8' }}>
+                  <div style={{ width: 220, fontSize: 12, color: 'var(--muted-2)' }}>
                     <div>
-                      Smart mode: <span style={{ color: t.policy === 'off' ? '#f87171' : effective.startsWith('Runs') ? '#34d399' : '#fbbf24' }}>{effective}</span>
+                      Smart mode: <span style={{ color: t.policy === 'off' ? 'var(--danger)' : effective.startsWith('Runs') ? 'var(--ok-2)' : 'var(--warn)' }}>{effective}</span>
                     </div>
                     <div>Read-only mode: {t.readonly && t.policy !== 'off' ? 'available' : 'not available'}</div>
                   </div>

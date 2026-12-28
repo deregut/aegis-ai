@@ -53,13 +53,13 @@ export default function MemoryPage() {
           <Button onClick={add} disabled={scope === 'project' && !projectId}>{t('common.add')}</Button>
         </div>
       )}
-      {err && <div style={{ color: '#f87171', marginBottom: 8 }}>{err}</div>}
-      {scope === 'conversation' && <div style={{ fontSize: 13, color: '#6b7280', marginBottom: 12 }}>Conversation memories are written by the assistant during a chat; you can review and delete them here.</div>}
+      {err && <div style={{ color: 'var(--danger)', marginBottom: 8 }}>{err}</div>}
+      {scope === 'conversation' && <div style={{ fontSize: 13, color: 'var(--faint)', marginBottom: 12 }}>Conversation memories are written by the assistant during a chat; you can review and delete them here.</div>}
       {!items.length && <Empty>{scope === 'project' && !projectId ? 'Choose a project to see its memories.' : 'Nothing remembered here yet. Add a fact above, or tell the assistant "remember that…" in a chat.'}</Empty>}
       {items.map((m) => (
         <Card key={m.id} actions={<Button variant="danger" onClick={async () => { if (confirm('Delete this memory?')) { await api(`/memories/${m.id}`, { method: 'DELETE' }); load(); } }}>{t('common.delete')}</Button>}>
-          <div style={{ fontSize: 14, color: '#e5e7eb' }}>{m.content}</div>
-          <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>
+          <div style={{ fontSize: 14, color: 'var(--text)' }}>{m.content}</div>
+          <div style={{ fontSize: 11, color: 'var(--faint)', marginTop: 4 }}>
             {m.scope}{m.projectId ? ` · ${projects.find((p) => p.id === m.projectId)?.name ?? m.projectId}` : ''}{m.hasEmbedding === false ? ' · no embedding (not searchable by meaning yet)' : ''}
           </div>
         </Card>
