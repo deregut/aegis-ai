@@ -50,7 +50,8 @@ export type ChatStreamEvent =
   | { type: 'reasoning'; text: string }
   | { type: 'tool_call'; id: string; name: string; arguments: string }
   | { type: 'tool_start'; toolCallId: string; name: string }
-  | { type: 'tool_result'; toolCallId: string; name: string; content: string; ok: boolean; messageId: string }
+  /** parentId: the message the tool result hangs off (the assistant call or the previous result of the same step) */
+  | { type: 'tool_result'; toolCallId: string; name: string; content: string; ok: boolean; messageId: string; parentId: string }
   | { type: 'usage'; promptTokens: number; completionTokens: number }
   | { type: 'notice'; message: string }
   | { type: 'done'; leafId: string | null }
@@ -634,9 +635,10 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
       const result = args
         ? await executeTool(tc.name, args, ctx, mode)
         : { ok: false, content: `Invalid JSON arguments for ${tc.name}: ${tc.arguments.slice(0, 200)}`, isError: true };
+      const toolParentId = leafId;
       const toolMsgId = await insertMessage({
         conversationId,
-        parentId: leafId,
+        parentId: toolParentId,
         role: 'tool',
         content: result.content,
         toolCallId: tc.id,
@@ -644,7 +646,7 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
       });
       leafId = toolMsgId;
       chain.push({ role: 'tool', content: result.content, toolCallId: tc.id, name: tc.name });
-      yield { type: 'tool_result', toolCallId: tc.id, name: tc.name, content: result.content, ok: result.ok, messageId: toolMsgId };
+      yield { type: 'tool_result', toolCallId: tc.id, name: tc.name, content: result.content, ok: result.ok, messageId: toolMsgId, parentId: toolParentId };
       if (input.signal?.aborted) break;
     }
   }

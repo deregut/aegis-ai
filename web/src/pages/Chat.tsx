@@ -9,6 +9,7 @@ import { iconBtn } from '../components/Layout';
 import MdInner from '../components/MdInner';
 import { ToolCard, type ToolCallState } from '../components/ToolCard';
 import { ApprovalItem, type Approval } from '../components/Approvals';
+import { chainTo, childrenOf, newestLeaf, toolResultParent } from '../lib/chain';
 import PromptLibrary from '../components/PromptLibrary';
 
 interface Conv { id: string; title: string; projectId?: string | null; updatedAt?: string; pinned?: boolean; systemPrompt?: string }
@@ -30,44 +31,6 @@ interface Att { fileId: string; name: string; mime: string; size: number; path?:
 interface Pending { key: string; name: string; mime: string; size: number; fileId?: string; error?: string }
 interface Project { id: string; name: string; defaultModel?: string | null; permissionMode?: string }
 interface Agent { id: string; name: string; enabled?: boolean; model?: string | null; permissionMode?: string }
-
-/** children by parent, newest last */
-function childrenOf(all: Msg[]) {
-  const map = new Map<string | null, Msg[]>();
-  for (const m of all) {
-    const k = m.parentId ?? null;
-    if (!map.has(k)) map.set(k, []);
-    map.get(k)!.push(m);
-  }
-  for (const list of map.values()) list.sort((a, b) => a.orderNum - b.orderNum);
-  return map;
-}
-
-/** Follow the newest child until a leaf. */
-function newestLeaf(id: string, kids: Map<string | null, Msg[]>): string {
-  let cur = id;
-  const seen = new Set<string>();
-  for (;;) {
-    if (seen.has(cur)) return cur;
-    seen.add(cur);
-    const next = kids.get(cur);
-    if (!next?.length) return cur;
-    cur = next[next.length - 1].id;
-  }
-}
-
-function chainTo(leaf: string | null, all: Msg[]): Msg[] {
-  const byId = new Map(all.map((m) => [m.id, m]));
-  const out: Msg[] = [];
-  const seen = new Set<string>();
-  let cur = leaf ? byId.get(leaf) : undefined;
-  while (cur && !seen.has(cur.id)) {
-    seen.add(cur.id);
-    out.push(cur);
-    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
-  }
-  return out.reverse();
-}
 
 export default function ChatPage() {
   const { conversationId: routeId } = useParams();
@@ -201,6 +164,8 @@ export default function ChatPage() {
     stoppedRef.current = false;
     let current: string | null = null;
     let finalLeaf: string | null = null;
+    /** newest message of this turn: what the next tool result hangs off when the server doesn't say */
+    let streamLeaf: string | null = null;
     const patch = (id: string, f: (m: Msg) => Msg) => setAll((p) => p.map((m) => (m.id === id ? f(m) : m)));
     try {
       const res = await fetch(apiUrl(path), {
@@ -219,9 +184,11 @@ export default function ChatPage() {
           case 'user_message':
             setAll((p) => [...p.filter((m) => !m.id.startsWith('tmp-')), { id: ev.id, parentId: ev.parentId ?? null, role: 'user', content: ev.content, attachments: ev.attachments ?? null, orderNum: Number.MAX_SAFE_INTEGER - 3 }]);
             setLeaf(ev.id);
+            streamLeaf = ev.id;
             break;
           case 'assistant_start':
             current = ev.id;
+            streamLeaf = ev.id;
             setAll((p) => [...p, { id: ev.id, parentId: ev.parentId, role: 'assistant', content: '', reasoning: '', toolCalls: [], orderNum: Number.MAX_SAFE_INTEGER - 2 }]);
             setLeaf(ev.id);
             break;
@@ -241,10 +208,15 @@ export default function ChatPage() {
           case 'tool_start':
             setToolState((s) => ({ ...s, [ev.toolCallId]: 'running' }));
             break;
-          case 'tool_result':
+          case 'tool_result': {
             setToolState((s) => ({ ...s, [ev.toolCallId]: ev.ok ? 'done' : 'error' }));
-            setAll((p) => [...p, { id: ev.messageId, parentId: null, role: 'tool', content: ev.content, toolCallId: ev.toolCallId, toolName: ev.name, orderNum: Number.MAX_SAFE_INTEGER - 1 }]);
+            // Keep the tool row on the branch (assistant → tool → next assistant), or
+            // chainTo() would stop at it and hide the history until the turn ends.
+            const parentId = toolResultParent(ev, streamLeaf ?? current);
+            streamLeaf = ev.messageId;
+            setAll((p) => [...p, { id: ev.messageId, parentId, role: 'tool', content: ev.content, toolCallId: ev.toolCallId, toolName: ev.name, orderNum: Number.MAX_SAFE_INTEGER - 1 }]);
             break;
+          }
           case 'notice':
             setNotice(ev.message);
             break;

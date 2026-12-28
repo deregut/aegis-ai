@@ -233,6 +233,11 @@ run('integration (real Postgres)', () => {
       expect(branch.map((x: any) => x.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'assistant']);
       expect(branch[4].content).toBe('all done');
       expect(branch[2].toolName).toBe('todo');
+      // tool_result events name their parent, so a client can keep the branch connected while streaming
+      const results = events.filter((e) => e.type === 'tool_result');
+      expect(results.map((e) => e.parentId)).toEqual([branch[1].id, branch[2].id]);
+      expect(results.map((e) => e.messageId)).toEqual([branch[2].id, branch[3].id]);
+      expect(events.filter((e) => e.type === 'assistant_start').map((e) => e.parentId)).toEqual([branch[0].id, branch[3].id]);
       // each assistant message keeps the tokens and cost of its own model call
       expect(branch[1].usage).toEqual({ promptTokens: 10, completionTokens: 5, costUsd: 10 * 2e-6 + 5 * 10e-6 });
       expect(branch[4].usage.promptTokens).toBe(1000);

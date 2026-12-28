@@ -7,6 +7,7 @@
 - Light theme: Settings → Appearance (light / dark / system), stored in the browser; all colors are CSS variables.
 - Import chats from the Markdown export or JSON; prompt library in the composer (save, edit, delete, insert).
 - MCP OAuth 2.1 for remote servers: protected-resource / authorization-server discovery, dynamic client registration (or a client id you enter), PKCE with a callback route, token refresh; tokens are kept encrypted in the Secrets Vault. Header tokens work as before.
+- Fix: chat history no longer disappears while a reply with tool calls is streaming (`tool_result` events carry their `parentId`, the client keeps the branch connected; also for regenerate/edit).
 
 ## 1.2.0 — usability pass
 
