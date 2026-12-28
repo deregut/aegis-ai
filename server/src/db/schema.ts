@@ -113,6 +113,8 @@ export const messages = pgTable(
     toolCalls: jsonb('tool_calls'),
     /** files attached to a user message: [{ fileId, name, mime, size, path }] */
     attachments: jsonb('attachments'),
+    /** assistant messages: { promptTokens, completionTokens, costUsd } of the model call that produced it (costUsd null when the model has no price) */
+    usage: jsonb('usage'),
     orderNum: integer('order_num').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },

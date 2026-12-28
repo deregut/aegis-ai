@@ -22,7 +22,9 @@ interface Msg {
   toolName?: string | null;
   orderNum: number;
   attachments?: Att[] | null;
+  usage?: Usage | null;
 }
+interface Usage { promptTokens: number; completionTokens: number; costUsd: number | null }
 interface Att { fileId: string; name: string; mime: string; size: number; path?: string }
 interface Pending { key: string; name: string; mime: string; size: number; fileId?: string; error?: string }
 interface Project { id: string; name: string; defaultModel?: string | null; permissionMode?: string }
@@ -219,6 +221,9 @@ export default function ChatPage() {
             break;
           case 'delta':
             if (current) patch(current, (m) => ({ ...m, content: m.content + ev.text }));
+            break;
+          case 'assistant_message':
+            if (ev.usage) patch(ev.id, (m) => ({ ...m, usage: ev.usage }));
             break;
           case 'reasoning':
             if (current) patch(current, (m) => ({ ...m, reasoning: (m.reasoning ?? '') + ev.text }));
@@ -675,12 +680,24 @@ function MessageRow(props: {
           <MdInner>{m.content}</MdInner>
         </div>
       )}
+      {m.usage && <UsageLine u={m.usage} />}
       <div className="msg-actions" style={{ display: 'flex', gap: 10, marginTop: 4 }}>
         {switcher}
         {props.onRegenerate && <button style={linkBtn} onClick={props.onRegenerate}>{t('chat.regenerate')}</button>}
         {m.content && <button style={linkBtn} onClick={() => navigator.clipboard?.writeText(m.content)}>Copy</button>}
       </div>
       </div>
+    </div>
+  );
+}
+
+/** Tokens and estimated cost of the model call behind one reply. */
+function UsageLine({ u }: { u: Usage }) {
+  const total = (u.promptTokens ?? 0) + (u.completionTokens ?? 0);
+  const cost = u.costUsd == null ? null : u.costUsd < 1 ? `$${u.costUsd.toFixed(4)}` : `$${u.costUsd.toFixed(2)}`;
+  return (
+    <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }} title={cost == null ? 'No price set for this model. Set one under Usage → Model prices.' : 'Estimated from the model prices under Usage.'}>
+      {total.toLocaleString()} tokens ({(u.promptTokens ?? 0).toLocaleString()} in · {(u.completionTokens ?? 0).toLocaleString()} out) · {cost ?? 'no price set'}
     </div>
   );
 }

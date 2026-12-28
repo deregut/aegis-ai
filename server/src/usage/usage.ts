@@ -36,6 +36,23 @@ async function priceFor(model: string): Promise<{ in: number; out: number } | nu
   return d ?? null;
 }
 
+/** For the Usage page: price per 1M tokens in effect for each model, and where it comes from. */
+export async function effectivePrices(models: string[]) {
+  const custom = (await getSetting<Record<string, { in: number; out: number }>>('model_prices').catch(() => undefined)) ?? {};
+  const out: { model: string; in: number | null; out: number | null; source: 'owner' | 'default' | 'none' }[] = [];
+  for (const m of models) {
+    const p = await priceFor(m);
+    out.push({ model: m, in: p ? +(p.in * 1e6).toPrecision(6) : null, out: p ? +(p.out * 1e6).toPrecision(6) : null, source: !p ? 'none' : custom[m] || Object.keys(custom).some((k) => m.startsWith(k)) ? 'owner' : 'default' });
+  }
+  return out;
+}
+
+/** Cost in USD, or null when no price is known for the model. */
+export async function estimateCostOrNull(model: string, prompt: number, completion: number): Promise<number | null> {
+  const p = await priceFor(model);
+  return p ? prompt * p.in + completion * p.out : null;
+}
+
 export async function estimateCost(model: string, prompt: number, completion: number): Promise<number> {
   const p = await priceFor(model);
   if (!p) return 0;

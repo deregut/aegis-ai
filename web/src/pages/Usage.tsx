@@ -47,6 +47,7 @@ export default function UsagePage() {
           {msg && <span style={{ fontSize: 13, color: '#9ca3af' }}>{msg}</span>}
         </div>
       </Card>
+      <ModelPrices />
       <Card title="By model (30 days)">
         {(usage?.byModel ?? []).map((r: any) => (
           <div key={r.model ?? 'unknown'} style={{ display: 'flex', fontSize: 13, color: '#cbd5e1', padding: '3px 0' }}>
@@ -65,5 +66,73 @@ export default function UsagePage() {
         ))}
       </Card>
     </div>
+  );
+}
+
+interface PriceRow { model: string; in: number | null; out: number | null; source: 'owner' | 'default' | 'none' }
+
+/** Per-model prices (USD per 1M tokens) used to estimate the cost shown under each reply. */
+function ModelPrices() {
+  const [rows, setRows] = useState<PriceRow[]>([]);
+  const [draft, setDraft] = useState<Record<string, { in: string; out: string }>>({});
+  const [msg, setMsg] = useState('');
+
+  const load = async () => {
+    const r = await api<PriceRow[]>('/usage/prices').catch(() => [] as PriceRow[]);
+    setRows(r);
+    setDraft(Object.fromEntries(r.map((p) => [p.model, { in: p.in == null ? '' : String(p.in), out: p.out == null ? '' : String(p.out) }])));
+  };
+  useEffect(() => {
+    load();
+  }, []);
+
+  const save = async () => {
+    setMsg('');
+    const current = ((await api<Record<string, unknown>>('/settings').catch(() => ({}))) as any).model_prices ?? {};
+    const next: Record<string, { in: number; out: number }> = { ...current };
+    for (const r of rows) {
+      const d = draft[r.model];
+      if (!d) continue;
+      if (d.in.trim() === '' && d.out.trim() === '') {
+        delete next[r.model];
+        continue;
+      }
+      const pin = Number(d.in || 0);
+      const pout = Number(d.out || 0);
+      if (!Number.isFinite(pin) || !Number.isFinite(pout) || pin < 0 || pout < 0) {
+        setMsg(`Invalid price for ${r.model}`);
+        return;
+      }
+      if (r.source !== 'owner' && r.in === pin && r.out === pout) continue; // unchanged default
+      next[r.model] = { in: pin, out: pout };
+    }
+    try {
+      await api('/settings', { method: 'PUT', body: JSON.stringify({ model_prices: next }) });
+      setMsg('Saved. New replies use these prices.');
+      load();
+    } catch (e: any) {
+      setMsg(e.message);
+    }
+  };
+
+  return (
+    <Card title="Model prices (USD per 1M tokens)">
+      <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 8 }}>Used to estimate the cost shown under each reply. Leave both empty for no price; the reply then shows tokens only.</div>
+      {!rows.length && <div style={{ fontSize: 13, color: '#6b7280' }}>No chat models enabled yet. Add them under Settings.</div>}
+      {rows.map((r) => (
+        <div key={r.model} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '3px 0', flexWrap: 'wrap' }}>
+          <span style={{ flex: 1, minWidth: 160, fontSize: 13, color: '#cbd5e1', overflowWrap: 'anywhere' }}>{r.model}</span>
+          <Input placeholder="input" value={draft[r.model]?.in ?? ''} onChange={(e) => setDraft({ ...draft, [r.model]: { ...(draft[r.model] ?? { in: '', out: '' }), in: e.target.value } })} style={{ width: 100 }} />
+          <Input placeholder="output" value={draft[r.model]?.out ?? ''} onChange={(e) => setDraft({ ...draft, [r.model]: { ...(draft[r.model] ?? { in: '', out: '' }), out: e.target.value } })} style={{ width: 100 }} />
+          <span style={{ width: 70, fontSize: 12, color: '#6b7280' }}>{r.source === 'owner' ? 'yours' : r.source === 'default' ? 'built-in' : 'not set'}</span>
+        </div>
+      ))}
+      {!!rows.length && (
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
+          <Button onClick={save}>Save prices</Button>
+          {msg && <span style={{ fontSize: 13, color: '#9ca3af' }}>{msg}</span>}
+        </div>
+      )}
+    </Card>
   );
 }

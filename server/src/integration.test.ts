@@ -216,9 +216,13 @@ run('integration (real Postgres)', () => {
       const roles = body.messages.map((x: any) => x.role);
       expect(roles.filter((r: string) => r === 'assistant')).toHaveLength(1);
       expect(roles.slice(-3)).toEqual(['assistant', 'tool', 'tool']);
-      return sse([{ choices: [{ delta: { content: 'all done' } }] }]);
+      return sse([{ choices: [{ delta: { content: 'all done' } }] }, { usage: { prompt_tokens: 1000, completion_tokens: 500 } }]);
     }) as any;
     try {
+      // owner-set price (USD per 1M tokens) drives the per-reply cost
+      await api('/settings', { method: 'PUT', body: JSON.stringify({ model_prices: { 'relay-model': { in: 2, out: 10 } } }) });
+      const prices = await (await api('/usage/prices')).json();
+      expect(prices).toEqual([{ model: 'relay-model', in: 2, out: 10, source: 'owner' }]);
       const conv = await (await api('/conversations', { method: 'POST', body: '{}' })).json();
       const { runTurn } = await import('./chat/engine.js');
       const events: any[] = [];
@@ -229,6 +233,19 @@ run('integration (real Postgres)', () => {
       expect(branch.map((x: any) => x.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'assistant']);
       expect(branch[4].content).toBe('all done');
       expect(branch[2].toolName).toBe('todo');
+      // each assistant message keeps the tokens and cost of its own model call
+      expect(branch[1].usage).toEqual({ promptTokens: 10, completionTokens: 5, costUsd: 10 * 2e-6 + 5 * 10e-6 });
+      expect(branch[4].usage.promptTokens).toBe(1000);
+      expect(branch[4].usage.costUsd).toBeCloseTo(1000 * 2e-6 + 500 * 10e-6, 10);
+      expect(events.filter((e) => e.type === 'assistant_message').map((e) => e.usage?.completionTokens)).toEqual([5, 500]);
+      // no price → tokens only, cost null
+      await api('/settings', { method: 'PUT', body: JSON.stringify({ model_prices: null }) });
+      call = 0;
+      const conv2 = await (await api('/conversations', { method: 'POST', body: '{}' })).json();
+      const ev2: any[] = [];
+      for await (const ev of runTurn({ conversationId: conv2.id, content: 'again', mode: 'smart' })) ev2.push(ev);
+      const b2 = await (await api(`/conversations/${conv2.id}/messages?leaf=${ev2.find((e) => e.type === 'done').leafId}`)).json();
+      expect(b2[1].usage).toEqual({ promptTokens: 10, completionTokens: 5, costUsd: null });
     } finally {
       globalThis.fetch = realFetch;
     }

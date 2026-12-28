@@ -18,7 +18,7 @@ import {
 } from '../storage/storage.js';
 import { createSecret, updateSecret, deleteSecret, listSecrets, normalizeDomains } from '../vault/vault.js';
 import { createBackup, listBackups, restoreBackup } from '../backup/backup.js';
-import { getUsageSummary, getSpendCaps, setSpendCap, clearSpendCap, isOverCap } from '../usage/usage.js';
+import { getUsageSummary, getSpendCaps, setSpendCap, clearSpendCap, isOverCap, effectivePrices } from '../usage/usage.js';
 import { listPendingApprovals, decideApproval } from '../permissions/approvals.js';
 import { normalizeMode } from '../permissions/gate.js';
 import {
@@ -1038,6 +1038,13 @@ apiRoutes.get('/usage', async (c) => {
   const summary = await getUsageSummary();
   const status = await isOverCap();
   return c.json({ ...summary, today: status.spent.daily, month: status.spent.monthly, warnings: status.warnings, overCap: status.over });
+});
+/** Price in effect (USD per 1M tokens) for each model the owner enabled, and whether it was set by the owner. */
+apiRoutes.get('/usage/prices', async (c) => {
+  const { getProviders } = await import('../settings/providers.js');
+  const list = ((await getProviders('chat')) as any[]).filter((p) => p.enabled);
+  const models = [...new Set(list.flatMap((p) => (p.models?.length ? p.models : p.model ? [p.model] : [])))] as string[];
+  return c.json(await effectivePrices(models));
 });
 apiRoutes.get('/usage/caps', async (c) => c.json({ caps: await getSpendCaps(), status: await isOverCap() }));
 apiRoutes.post('/usage/caps', async (c) => {

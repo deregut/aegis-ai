@@ -9,7 +9,7 @@ import { skillIndex } from '../tools/skills.js';
 import { resolveChatRuntime } from '../settings/providers.js';
 import { getSetting } from '../settings/store.js';
 import { minMode, normalizeMode, type PermissionMode } from '../permissions/gate.js';
-import { assertWithinBudget, recordUsage } from '../usage/usage.js';
+import { assertWithinBudget, recordUsage, estimateCostOrNull } from '../usage/usage.js';
 import { embedTexts } from '../llm/embeddings.js';
 import { logger } from '../lib/logger.js';
 
@@ -33,10 +33,18 @@ export const MODE_MAX_STEPS: Record<PermissionMode, number> = {
 };
 
 
+/** Tokens and estimated cost of the model call behind one assistant message. */
+export interface MessageUsage {
+  promptTokens: number;
+  completionTokens: number;
+  /** USD; null when no price is set for the model */
+  costUsd: number | null;
+}
+
 export type ChatStreamEvent =
   | { type: 'user_message'; id: string; content: string; parentId: string | null; attachments?: Attachment[] }
   | { type: 'assistant_start'; id: string; parentId: string }
-  | { type: 'assistant_message'; id: string; content: string }
+  | { type: 'assistant_message'; id: string; content: string; usage?: MessageUsage | null }
   | { type: 'delta'; text: string }
   | { type: 'reasoning'; text: string }
   | { type: 'tool_call'; id: string; name: string; arguments: string }
@@ -331,6 +339,7 @@ async function insertMessage(values: {
   toolName?: string | null;
   toolCalls?: unknown;
   attachments?: Attachment[] | null;
+  usage?: MessageUsage | null;
 }): Promise<string> {
   const [row] = await db
     .insert(messages)
@@ -338,6 +347,7 @@ async function insertMessage(values: {
       ...values,
       toolCalls: (values.toolCalls ?? null) as any,
       attachments: (values.attachments?.length ? values.attachments : null) as any,
+      usage: (values.usage ?? null) as any,
       orderNum: sql`(SELECT COALESCE(MAX(order_num), 0) + 1 FROM messages WHERE conversation_id = ${values.conversationId})`,
     })
     .returning({ id: messages.id });
@@ -551,8 +561,11 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
       failure = input.signal?.aborted ? null : errMsg(e);
     }
 
+    let usageRow: MessageUsage | null = null;
     if (usage) {
-      await recordUsage({ model: runtime.model, kind: agent ? 'agent' : 'chat', promptTokens: usage.p, completionTokens: usage.c, conversationId, projectId: conv.projectId });
+      const costUsd = await estimateCostOrNull(runtime.model, usage.p, usage.c).catch(() => null);
+      usageRow = { promptTokens: usage.p, completionTokens: usage.c, costUsd };
+      await recordUsage({ model: runtime.model, kind: agent ? 'agent' : 'chat', promptTokens: usage.p, completionTokens: usage.c, conversationId, projectId: conv.projectId, costUsd: costUsd ?? 0 });
     }
 
     // Persist whatever was produced (partial output survives aborts/errors).
@@ -565,9 +578,10 @@ export async function* runTurn(input: RunTurnInput): AsyncGenerator<ChatStreamEv
         content,
         reasoning: reasoning || null,
         toolCalls: toolCalls.length && !failure && !input.signal?.aborted ? toolCalls : null,
+        usage: usageRow,
       });
       leafId = assistantId;
-      yield { type: 'assistant_message', id: assistantId, content };
+      yield { type: 'assistant_message', id: assistantId, content, usage: usageRow };
     }
     if (failure) {
       yield { type: 'error', message: failure };
