@@ -43,6 +43,63 @@ vi.mock('./llm/embeddings.js', () => ({
   })),
 }));
 
+// Runs first: a brand-new deployment whose database is completely EMPTY,
+// reached through the real serverless entrypoints (Vercel / Netlify).
+run('serverless entry: automatic migration on an empty database', () => {
+  // Non-literal specifiers keep the entry files (outside src/) out of `tsc`'s rootDir.
+  const entry = async (path: string) => (await import(/* @vite-ignore */ path)).default as (req: Request, ctx?: unknown) => Promise<Response>;
+  const login = (password: string) =>
+    new Request('http://localhost/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-real-ip': '198.51.100.7' },
+      body: JSON.stringify({ password }),
+    });
+
+  it('first request creates the whole schema, then owner bootstrap + login work', async () => {
+    const { pool } = await import('./db/client.js');
+    await pool.query('DROP SCHEMA IF EXISTS public CASCADE');
+    await pool.query('CREATE SCHEMA public');
+    const before = await pool.query("SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = 'public'");
+    expect(before.rows[0].n).toBe(0);
+
+    const vercel = await entry('../api/index.js');
+    const res = await vercel(login(process.env.OWNER_PASSWORD!));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('set-cookie') ?? '').toContain('aegis_session=');
+
+    const { MIGRATIONS } = await import('./db/migrations.generated.js');
+    const { sha256Hex } = await import('./db/migrate-core.js');
+    const recorded = await pool.query('SELECT name, checksum FROM __drizzle_migrations ORDER BY name');
+    expect(recorded.rows).toEqual(await Promise.all(MIGRATIONS.map(async (m) => ({ name: m.name, checksum: await sha256Hex(m.sql) }))));
+    const tables = await pool.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'");
+    const names = tables.rows.map((r: any) => r.table_name);
+    for (const t of ['owners', 'settings', 'secrets', '__drizzle_migrations']) expect(names).toContain(t);
+    const owners = await pool.query('SELECT count(*)::int AS n FROM owners');
+    expect(owners.rows[0].n).toBe(1);
+
+    // Later requests on the same instance do not migrate again.
+    const stamp = await pool.query('SELECT applied_at FROM __drizzle_migrations');
+    expect((await vercel(login('wrong-password-123'))).status).toBe(401);
+    const netlify = await entry('../netlify/functions/api.js');
+    expect((await netlify(new Request('http://localhost/api/health'), {})).status).toBe(200);
+    expect((await pool.query('SELECT applied_at FROM __drizzle_migrations')).rows).toEqual(stamp.rows);
+  });
+
+  it('concurrent instances on an empty database apply the schema exactly once', async () => {
+    const { pool, sql, runInTransaction } = await import('./db/client.js');
+    await pool.query('DROP SCHEMA IF EXISTS public CASCADE');
+    await pool.query('CREATE SCHEMA public');
+    const { applyMigrations, applyMigrationFile, sha256Hex } = await import('./db/migrate-core.js');
+    const { MIGRATIONS } = await import('./db/migrations.generated.js');
+    const client = { sql: (text: string, params: unknown[] = []) => sql(text, params), runInTransaction };
+    const results = await Promise.all(Array.from({ length: 4 }, () => applyMigrations(client, MIGRATIONS)));
+    expect(results.flat()).toEqual(MIGRATIONS.map((m) => m.name));
+    // An instance that read stale state skips (post-lock re-check) instead of re-applying.
+    expect(await applyMigrationFile(client, MIGRATIONS[0], await sha256Hex(MIGRATIONS[0].sql))).toBe(false);
+    expect(await applyMigrations(client, MIGRATIONS)).toEqual([]);
+  });
+});
+
 run('integration (real Postgres)', () => {
   let m: any; // lazily imported modules
   let cookie = '';

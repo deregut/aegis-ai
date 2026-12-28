@@ -6,7 +6,9 @@ import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 
 const port = 55000 + Math.floor(Math.random() * 1000);
 const db = await PGlite.create({ extensions: { vector } });
-const server = new PGLiteSocketServer({ db, port, host: '127.0.0.1' });
+// maxConnections 2: pg-pool destroys a client whose query failed and reconnects
+// at once; with 1 the new socket can be refused while the old one closes.
+const server = new PGLiteSocketServer({ db, port, host: '127.0.0.1', maxConnections: 2 });
 await server.start();
 
 const placeholder = (n) => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(n))));

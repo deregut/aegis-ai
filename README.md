@@ -64,8 +64,18 @@ included so deep links like `/chat/…` load the app.
 
 ## Deploy serverless
 
-Run `npm run db:migrate` (from your machine or CI, with `DATABASE_URL` set)
-before each deploy that changes the schema.
+Migrations run automatically: each serverless instance (Workers, Vercel,
+Netlify, including the scheduled tick) applies any pending schema change once,
+before it handles its first request, so merge → auto-deploy needs no manual
+step. A brand-new empty database gets the whole schema on the first request.
+Concurrent instances are safe (Postgres advisory lock), and an up-to-date
+database costs one quick query per instance start. If a migration fails, the
+API answers `503` with the error and retries on the next request.
+
+Running `npm run db:migrate` yourself (from your machine or CI, with
+`DATABASE_URL` set) is optional. To turn automatic migration off, set
+`AUTO_MIGRATE=false`; then run `npm run db:migrate` before each deploy that
+changes the schema.
 
 **Cloudflare Workers**
 

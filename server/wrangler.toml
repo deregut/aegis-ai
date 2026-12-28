@@ -24,7 +24,7 @@ run_worker_first = ["/api/*"]
 "dotenv" = "./edge-stubs/dotenv-config.js"
 
 [vars]
-AUTO_MIGRATE = "false" # run `npm run db:migrate` from CI/your machine before deploying
+AUTO_MIGRATE = "true" # schema migrates on the first request; "false" to opt out and run `npm run db:migrate` yourself
 NODE_ENV = "production"
 
 # Scheduler/task tick. Cron Triggers call the exported scheduled() handler.

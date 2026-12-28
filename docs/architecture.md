@@ -31,10 +31,12 @@ Rules that keep one code base working everywhere:
 - No module reads `process` or env at import time. `env.ts` validates lazily;
   the DB clients, storage client and logger are created on first use. The
   Worker injects bindings with `setEnv()` and only then imports the app.
-- Node-only code (static files, `node:dns`, migrations) is imported only by the
+- Node-only code (static files, `node:dns`, the disk migration reader) is imported only by the
   Node entry or loaded dynamically with a fallback (SSRF uses DNS-over-HTTPS
   when `node:dns` is missing).
-- Migrations are a deploy step on serverless targets: `npm run db:migrate`.
+- Serverless entries migrate automatically once per instance before the first
+  request (`src/db/auto-migrate.ts`, embedded copy of `drizzle/*.sql` in
+  `src/db/migrations.generated.ts`; regenerate with `npm run db:embed`).
 
 Serverless limits to know: long agent turns stream over SSE; Vercel needs a
 plan that allows `maxDuration: 300`, Netlify streams for at most ~20 s, and a
