@@ -13,7 +13,15 @@ export default function McpPage() {
   const [tools, setTools] = useState<Record<string, string>>({});
   const [err, setErr] = useState('');
 
-  const load = () => api<McpServer[]>('/mcp').then(setList).catch(() => {});
+  const load = () =>
+    api<McpServer[]>('/mcp')
+      .then((l) => {
+        setList(l);
+        // Connect to every enabled server right away and show its tools or the error.
+        for (const s of l) if (s.enabled) listTools(s);
+        return l;
+      })
+      .catch(() => [] as McpServer[]);
   useEffect(() => { load(); api<Secret[]>('/secrets').then(setSecrets).catch(() => {}); }, []);
 
   const add = async () => {
@@ -35,16 +43,17 @@ export default function McpPage() {
     }
   };
   const listTools = async (s: McpServer) => {
-    setTools((p) => ({ ...p, [s.id]: '…' }));
+    setTools((p) => ({ ...p, [s.id]: 'Connecting…' }));
     try {
       const r = await api<{ name: string; description?: string }[]>(`/mcp/servers/${s.id}/tools`);
-      setTools((p) => ({ ...p, [s.id]: r.map((x) => `• ${x.name}${x.description ? ` — ${x.description}` : ''}`).join('\n') || '(no tools)' }));
+      setTools((p) => ({ ...p, [s.id]: `Connected · ${r.length} tool${r.length === 1 ? '' : 's'}\n` + (r.map((x) => `• ${x.name}${x.description ? ` — ${x.description.split('\n')[0]}` : ''}`).join('\n') || '(no tools)') }));
     } catch (e: any) {
       setTools((p) => ({ ...p, [s.id]: `error: ${e.message}` }));
     }
   };
   const toggle = async (s: McpServer) => {
     await api(`/mcp/servers/${s.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !s.enabled }) });
+    if (s.enabled) setTools((p) => { const n = { ...p }; delete n[s.id]; return n; });
     load();
   };
 
@@ -69,14 +78,13 @@ export default function McpPage() {
         <Card key={s.id} title={s.name}
           actions={
             <>
-              <Button variant="ghost" onClick={() => listTools(s)}>Tools</Button>
               <Button variant="ghost" onClick={() => toggle(s)}>{s.enabled ? 'enabled' : 'disabled'}</Button>
               <Button variant="danger" onClick={async () => { if (confirm(`Remove MCP server "${s.name}"?`)) { await api(`/mcp/${s.id}`, { method: 'DELETE' }); load(); } }}>{t('common.delete')}</Button>
             </>
           }
         >
           <div style={{ fontSize: 13, color: '#9ca3af' }}>{s.url}</div>
-          {tools[s.id] && <pre style={{ fontSize: 12, color: '#cbd5e1', whiteSpace: 'pre-wrap' }}>{tools[s.id]}</pre>}
+          {tools[s.id] && <pre style={{ fontSize: 12, color: tools[s.id].startsWith('error:') ? '#f87171' : '#cbd5e1', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{tools[s.id]}</pre>}
         </Card>
       ))}
     </div>
