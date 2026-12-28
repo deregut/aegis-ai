@@ -5,6 +5,7 @@ import { db, runInTransaction } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { eq, and, asc, desc, sql, isNull, inArray } from 'drizzle-orm';
 import { runTurn, walkChain, type ChainRow, type RunTurnInput } from '../chat/engine.js';
+import { turns, TURN_HEARTBEAT_MS } from '../chat/turns.js';
 import {
   presignPut,
   presignGet,
@@ -73,23 +74,21 @@ async function body<T extends z.ZodTypeAny>(c: Context, schemaDef: T): Promise<z
   return schemaDef.parse(raw ?? {});
 }
 
-/** Turns in progress, by conversation, so Stop can end one explicitly. */
-const runningTurns = new Map<string, AbortController>();
-
 /**
  * Stream a turn as Server-Sent Events.
  * - Headers and an initial padding comment stop reverse proxies (nginx, ingress,
  *   CDN) from buffering the stream until it ends.
  * - A heartbeat comment every 10 s keeps idle proxies from closing the
- *   connection during long tool calls.
+ *   connection during long tool calls. The same tick refreshes the turn's
+ *   heartbeat in the database (see chat/turns.ts), so `/running` and `/stop`
+ *   work from any server instance.
  * - If the browser disconnects (a proxy timeout, a closed tab), the turn keeps
- *   running and is saved; it only stops on an explicit Stop.
+ *   running, keeps its heartbeat and is saved; it only stops on an explicit Stop.
  */
-function sse(c: Context, gen: AsyncGenerator<unknown>, abort: AbortController, conversationId: string) {
+async function sse(c: Context, gen: AsyncGenerator<unknown>, abort: AbortController, conversationId: string) {
   c.header('Cache-Control', 'no-cache, no-transform');
   c.header('X-Accel-Buffering', 'no');
-  runningTurns.get(conversationId)?.abort();
-  runningTurns.set(conversationId, abort);
+  const turn = await turns.start(conversationId, abort);
   return streamSSE(c, async (stream) => {
     let open = true;
     stream.onAbort(() => {
@@ -105,14 +104,17 @@ function sse(c: Context, gen: AsyncGenerator<unknown>, abort: AbortController, c
     };
     const send = (ev: unknown) => write(`data: ${JSON.stringify(ev)}\n\n`);
     await write(`:${' '.repeat(2048)}\n\n`);
-    const beat = setInterval(() => void write(':\n\n'), 10_000);
+    const beat = setInterval(() => {
+      void write(':\n\n');
+      void turn.beat();
+    }, TURN_HEARTBEAT_MS);
     try {
       for await (const ev of gen) await send(ev);
     } catch (e) {
       await send({ type: 'error', message: (e as Error).message });
     } finally {
       clearInterval(beat);
-      if (runningTurns.get(conversationId) === abort) runningTurns.delete(conversationId);
+      await turn.end();
     }
     await send({ type: 'stream_end' });
   });
@@ -303,14 +305,16 @@ apiRoutes.post('/chat/:id', async (c) => {
   return sse(c, runTurn(input), abort, input.conversationId);
 });
 
-/** Whether a turn is still running (the UI polls this after a dropped connection). */
-apiRoutes.get('/chat/:id/running', (c) => c.json({ running: runningTurns.has(idParam(c)) }));
+/**
+ * Whether a turn is still running, on any server instance (the UI polls this
+ * after a dropped connection and when it opens a conversation).
+ */
+apiRoutes.get('/chat/:id/running', async (c) => c.json({ running: await turns.isRunning(idParam(c)) }));
 
-/** Stop the turn running in a conversation (the Stop button). */
+/** Stop the turn running in a conversation (the Stop button), on any server instance. */
 apiRoutes.post('/chat/:id/stop', async (c) => {
-  const a = runningTurns.get(idParam(c));
-  a?.abort();
-  return c.json({ ok: true, stopped: !!a });
+  const stopped = await turns.stop(idParam(c));
+  return c.json({ ok: true, stopped });
 });
 
 /**

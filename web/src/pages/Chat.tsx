@@ -10,6 +10,7 @@ import MdInner from '../components/MdInner';
 import { ToolCard, type ToolCallState } from '../components/ToolCard';
 import { ApprovalItem, type Approval } from '../components/Approvals';
 import { chainTo, childrenOf, newestLeaf, toolResultParent } from '../lib/chain';
+import { followTurn } from '../lib/follow';
 import PromptLibrary from '../components/PromptLibrary';
 
 interface Conv { id: string; title: string; projectId?: string | null; updatedAt?: string; pinned?: boolean; systemPrompt?: string }
@@ -75,12 +76,15 @@ export default function ChatPage() {
   const stoppedRef = useRef(false);
   /** Conversation we just created and are streaming into: don't reload it on route change. */
   const freshConvRef = useRef<string | null>(null);
+  /** Bumped when the view moves to another conversation: cancels following/streaming the old one. */
+  const viewRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const refreshConvos = useCallback(() => api<Conv[]>('/conversations').then(setConvos).catch(() => {}), []);
 
-  const loadConv = useCallback(async (id: string, preferLeaf?: string | null) => {
+  const loadConv = useCallback(async (id: string, preferLeaf?: string | null, stale?: () => boolean) => {
     const rows = await api<Msg[]>(`/conversations/${id}/messages`);
+    if (stale?.()) return; // the view moved to another conversation meanwhile
     setAll(rows);
     if (preferLeaf && rows.some((r) => r.id === preferLeaf)) setLeaf(preferLeaf);
     else {
@@ -106,16 +110,66 @@ export default function ChatPage() {
     if (a) setAgentId(a);
   }, [search]);
 
+  /**
+   * Follow a turn the server runs without a live stream to this page (the
+   * connection dropped, or the chat was opened while its turn runs): reload
+   * the saved messages until it ends. Stops when the view changes.
+   */
+  const follow = useCallback(
+    async (convId: string, view: number, interrupted = true) => {
+      const stale = () => view !== viewRef.current;
+      setStreaming(true);
+      if (interrupted) setNotice('Connection interrupted — still receiving the answer…');
+      await followTurn({
+        isRunning: () => api<{ running: boolean }>(`/chat/${convId}/running`).then((r) => r.running),
+        reload: () => loadConv(convId, undefined, stale),
+        cancelled: stale,
+      });
+      if (stale()) return;
+      setNotice('');
+      setError('');
+      setStreaming(false);
+      refreshConvos();
+    },
+    [loadConv, refreshConvos],
+  );
+
   useEffect(() => {
     if (routeId && routeId === freshConvRef.current) return;
+    // Another conversation: stop following/streaming the previous one into this view
+    // (its turn keeps running on the server and is followed again when reopened).
+    const view = ++viewRef.current;
+    freshConvRef.current = null;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
     setError('');
     setNotice('');
-    if (routeId) loadConv(routeId).catch((e) => setError(String(e.message ?? e)));
-    else {
+    if (routeId) {
+      const stale = () => view !== viewRef.current;
+      loadConv(routeId, undefined, stale)
+        .then(async () => {
+          // Opened (or refreshed) while a turn is still running: follow it.
+          const r = await api<{ running: boolean }>(`/chat/${routeId}/running`).catch(() => ({ running: false }));
+          if (r.running && !stale()) await follow(routeId, view);
+        })
+        .catch((e) => {
+          if (!stale()) setError(String(e.message ?? e));
+        });
+    } else {
       setAll([]);
       setLeaf(null);
     }
-  }, [routeId, loadConv]);
+  }, [routeId, loadConv, follow]);
+
+  // Leaving the chat page cancels following (the server keeps the turn running).
+  useEffect(
+    () => () => {
+      viewRef.current++;
+      abortRef.current?.abort();
+    },
+    [],
+  );
 
   // Pending approvals / questions for this conversation (polled while a turn runs).
   useEffect(() => {
@@ -155,6 +209,7 @@ export default function ChatPage() {
 
   /** Stream a turn from any chat endpoint, applying events to local state. */
   const stream = async (convId: string, path: string, body: Record<string, unknown>) => {
+    const view = viewRef.current;
     setStreaming(true);
     setError('');
     setNotice('');
@@ -166,6 +221,10 @@ export default function ChatPage() {
     let finalLeaf: string | null = null;
     /** newest message of this turn: what the next tool result hangs off when the server doesn't say */
     let streamLeaf: string | null = null;
+    /** the server accepted the turn (a refused request has nothing to follow) */
+    let started = false;
+    /** the server closed the stream itself (`stream_end`): the turn is over even without `done` */
+    let ended = false;
     const patch = (id: string, f: (m: Msg) => Msg) => setAll((p) => p.map((m) => (m.id === id ? f(m) : m)));
     try {
       const res = await fetch(apiUrl(path), {
@@ -179,6 +238,7 @@ export default function ChatPage() {
         const b = await res.json().catch(() => ({}));
         throw new Error(b.error ?? `HTTP ${res.status}`);
       }
+      started = true;
       await readEvents(res, (ev) => {
         switch (ev.type) {
           case 'user_message':
@@ -226,29 +286,30 @@ export default function ChatPage() {
           case 'done':
             finalLeaf = ev.leafId;
             break;
+          case 'stream_end':
+            ended = true;
+            break;
         }
       });
     } catch (e: any) {
       if (e?.name !== 'AbortError') setError(String(e?.message ?? e));
     } finally {
-      abortRef.current = null;
-      if (!finalLeaf && !stoppedRef.current) {
-        // The connection dropped (proxy timeout, network) but the server keeps
-        // working on the answer: follow it until it is saved.
-        setNotice('Connection interrupted — still receiving the answer…');
-        for (let i = 0; i < 300; i++) {
-          const r = await api<{ running: boolean }>(`/chat/${convId}/running`).catch(() => ({ running: false }));
-          await loadConv(convId).catch(() => {});
-          if (!r.running) break;
-          await new Promise((res) => setTimeout(res, 2000));
-        }
-        setNotice('');
-        setError('');
+      if (abortRef.current === abort) abortRef.current = null;
+      if (view !== viewRef.current) {
+        // The user moved to another conversation; that view owns the state now.
+        refreshConvos();
+      } else if (started && !finalLeaf && !ended) {
+        // The connection dropped (proxy timeout, network, serverless limit) but
+        // the server keeps working on the answer: follow it until it is saved.
+        // After Stop, follow quietly until the turn has really ended (a turn on
+        // another server instance sees the Stop on its next heartbeat) and its
+        // partial reply is saved.
+        await follow(convId, view, !stoppedRef.current);
       } else {
         await loadConv(convId, finalLeaf ?? current).catch(() => {});
+        setStreaming(false);
+        refreshConvos();
       }
-      setStreaming(false);
-      refreshConvos();
     }
   };
 

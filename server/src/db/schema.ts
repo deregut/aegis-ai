@@ -96,6 +96,14 @@ export const conversations = pgTable('conversations', {
   systemPrompt: text('system_prompt').notNull().default(''),
   /** pinned conversations are listed first */
   pinned: boolean('pinned').notNull().default(false),
+  /**
+   * The turn in progress, kept in the database so every server instance (each
+   * serverless isolate/function) can tell whether it is still running and ask
+   * it to stop. Alive while turnHeartbeatAt is recent; cleared when it ends.
+   */
+  turnId: uuid('turn_id'),
+  turnHeartbeatAt: timestamp('turn_heartbeat_at', { withTimezone: true }),
+  turnStopRequested: boolean('turn_stop_requested').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
